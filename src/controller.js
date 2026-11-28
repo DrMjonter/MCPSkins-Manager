@@ -3,11 +3,15 @@ const {Manager} = require('./state/manager');
 const {VERSION} = require('./version');
 const {AnimationSession} = require('./assets/animation');
 const {canvasRaster} = require('./integration/raster');
+const {iconRaster} = require('./integration/icon-raster');
+const {renderSkin} = require('./integration/icon-render');
+const {imagePlan,saveImages} = require('./assets/icon-generator');
+const {iconGeneratorComponent} = require('./ui/icon-generator');
 const {animationComponent} = require('./ui/animation');
 const {NativeAnimations,saveNativeMetadata} = require('./integration/native-animation');
 const {UpdateChecker} = require('./integration/updates');
 const {PackPaths, packDirectorySelection} = require('./domain/paths');
-const {clone, equalJSON, defaultColor, emptyDraft, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require('./domain/skin');
+const {clone, equalJSON, defaultColor, emptyDraft, draftFromRow, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require('./domain/skin');
 const {exportInventory,runtimePlan,validateFilename} = require('./assets/pack-export');
 const {ExportSelection} = require('./state/export');
 const {exportComponent} = require('./ui/export');
@@ -53,6 +57,7 @@ class Controller {
         this.manager = new Manager();
         this.updates = new UpdateChecker(VERSION, options);
         this.nativeAnimations = new NativeAnimations(); this.animations = new Map(); this.raster = options.raster || null;
+        this.imageRenderer=options.imageRenderer || renderSkin;this.imageRaster=options.imageRaster || iconRaster;
         this.desktop = new Desktop(nativeRequire);
         this.bridge = new BlockbenchBridge(this.desktop.path);
         this.storage = storage;
@@ -836,6 +841,112 @@ class Controller {
             if(session) await session.preferNative();
             if(this.nativeAnimations.get('Texture')?.selected!==texture) throw new Error('The selected texture changed. Try duplicating the current frame again.');
             return this.nativeAnimations.duplicateCurrentFrame(session);
+        });
+    }
+    projectSkin(project=this.nativeAnimations.get('Project')) {
+        if(!project || !this.manager.state.ready || !this.manager.repository) return null;
+        const paths=this.manager.repository.paths;
+        const candidates=this.manager.state.rows.flatMap(row=>{
+            try {const draft=draftFromRow(row,this.manager.state.rarities);return [{row,draft,...assetSelection(paths,draft)}];}
+            catch {return [];}
+        });
+        const texture=project.mcpskins_asset?.texture;
+        const matches=({folder,id},files)=>{
+            return files.some(file=>this.bridge.same(file,paths.path.join(folder,id+'.png')));
+        };
+        if(texture) {
+            const linked=candidates.find(candidate=>matches(candidate,[texture]));
+            if(linked) return linked.row;
+        }
+        const textures=(project.textures || []).map(t=>t.path).filter(Boolean);
+        const painted=candidates.find(candidate=>matches(candidate,textures));
+        if(painted) return painted.row;
+        const model=candidates.find(({draft,folder,id})=>{
+            return [paths.modelForSkin(draft.weapon,id,draft.kind),paths.path.join(folder,id+'.json'),paths.path.join(folder,id+'.geo.json')]
+                .some(file=>this.bridge.same(file,project.export_path) || this.bridge.same(file,project.save_path));
+        });
+        return model?.row || null;
+    }
+    openIconGeneratorFromProject() {
+        return this.run(async()=>{
+            const project=this.nativeAnimations.get('Project'),row=this.projectSkin(project);
+            if(!row || this.manager.state.iconGenerating) return;
+            await this.select(row);
+            if(this.disposed || this.nativeAnimations.get('Project')!==project || this.manager.selected?.key!==row.key || this.manager.selection.length!==1) return;
+            return this.openIconGenerator();
+        });
+    }
+    openIconGenerator() {
+        if(!this.manager.selected || this.manager.selection.length>1 || this.manager.duplicateSource || this.manager.state.iconGenerating) return;
+        return this.run(async ()=>{
+            const repository=this.manager.repository,selected=this.manager.selected,draft={...this.manager.state.draft};
+            const selection=assetSelection(repository.paths,draft);
+            if(selection.id!==selected.skin.id) throw new Error('Save the skin ID change before generating images.');
+            this.manager.state.iconGenerating=true;
+            try {
+                const files=await this.openModel();
+                if(!files || this.disposed) return;
+                const loaded=await this.nativeAnimations.wait(files.texture,(a,b)=>this.bridge.same(a,b));
+                if(!loaded || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) return;
+                const project=loaded.project,raster=this.imageRaster();
+                const state={id:selection.id,side:'west',iconSize:256,hudHeight:128,angle:45,padding:6,glow:false,strength:35,flip:false,
+                    color:defaultColor(draft.rarity,this.manager.state.rarities),saveIcon:true,saveHud:true,icon:'',hud:'',busy:false,error:'',status:''};
+                let source,images,timer,closed=false;
+                const valid=()=>{
+                    if(closed || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) throw new Error('Reopen the generator for the selected skin.');
+                };
+                const compose=()=>{
+                    clearTimeout(timer);state.error='';state.status='';
+                    try {images=raster.compose(source,state,state.color);state.icon=images.icon.url;state.hud=images.hud.url;return true;}
+                    catch(error) {images=null;state.error=error.message;return false;}
+                };
+                const refresh=()=>{
+                    try {
+                        valid();
+                        if(this.nativeAnimations.get('Project')!==project) throw new Error('Select this skin\'s model tab before refreshing the render.');
+                        source=this.imageRenderer(project,state.side);compose();
+                    } catch(error) {images=null;state.error=error.message;}
+                };
+                const canWrite=plan=>{
+                    valid();
+                    const projects=this.nativeAnimations.get('ModelProject')?.all || [];
+                    if(projects.some(p=>(p.textures || []).some(texture=>texture.saved===false && plan.some(entry=>this.bridge.same(texture.path,entry.file)))))
+                        throw new Error('Save the open icon or HUD texture edits in Blockbench before replacing them.');
+                    for(const session of this.animations.values()) if(plan.some(entry=>this.bridge.same(entry.file,session.texture)) && (session.running || session.state.busy || session.state.dirty))
+                        throw new Error('Finish the pending animation edits before replacing these images.');
+                };
+                const save=async()=>{
+                    if(state.busy) return;
+                    state.busy=true;state.error='';
+                    try {
+                        valid();if(!compose()) return;
+                        const output={...(state.saveIcon?{icon:images.icon.bytes}:{}),...(state.saveHud?{hud:images.hud.bytes}:{})};
+                        const plan=imagePlan(repository.fs,repository.paths,draft,output);canWrite(plan);
+                        const existing=plan.filter(entry=>entry.before);
+                        if(existing.length) {
+                            const choice=await new Promise(resolve=>Blockbench.showMessageBox({title:'Replace Images',message:'Replace these existing images?\n\n'+existing.map(entry=>repository.paths.path.basename(entry.file)).join('\n'),buttons:['Replace','Cancel'],confirm:0,cancel:1},resolve));
+                            if(choice!==0) return;
+                        }
+                        canWrite(plan);saveImages(repository.fs,repository.paths,draft,output,plan);
+                        // Refresh already imported images without selecting or adding textures.
+                        for(const p of this.nativeAnimations.get('ModelProject')?.all || []) for(const texture of p.textures || [])
+                            if(plan.some(entry=>this.bridge.same(entry.file,texture.path)) && typeof texture.fromPath==='function') texture.fromPath(texture.path);
+                        this.updatePreviews();this.updateHealth(true);
+                        state.status='Saved '+plan.map(entry=>repository.paths.path.basename(entry.file)).join(' and ')+'.';
+                    } catch(error) {state.error=error.message;}
+                    finally {state.busy=false;}
+                };
+                const close=()=>{if(state.busy)return false;closed=true;clearTimeout(timer);source=null;images=null;this.dialogs.delete(dialog);};
+                this.removeDialog('mcpskins_icon_generator');
+                const dialog=new Dialog('mcpskins_icon_generator',{title:'Generate Icons / HUD',width:800,buttons:['Close'],confirmIndex:0,cancelIndex:0,onConfirm:close,onCancel:close,
+                    component:iconGeneratorComponent(state,{refresh,save,edit:(key,value)=>{
+                        if(state.busy)return;
+                        state[key]=value;state.status='';
+                        if(key==='side') refresh();
+                        else if(key!=='saveIcon' && key!=='saveHud') {clearTimeout(timer);timer=setTimeout(()=>{if(!closed && !this.disposed)compose();},120);}
+                    }})});
+                this.dialogs.add(dialog);refresh();dialog.show();return dialog;
+            } finally {this.manager.state.iconGenerating=false;}
         });
     }
     openAnimatedTextures() {

@@ -1,5 +1,19 @@
 'use strict';
 module.exports = `
+.mcpskins-image-generator {max-height:72vh;overflow:auto;font-size:13px}
+.mcpskins-generator-controls {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 16px}
+.mcpskins-generator-controls label {display:flex;flex-direction:column;gap:6px;min-width:0}
+.mcpskins-image-generator input[type=number],.mcpskins-image-generator select {background:var(--color-back);border:1px solid var(--color-border);border-radius:3px;min-height:32px;width:100%;padding:5px 8px;box-sizing:border-box}
+.mcpskins-generator-toggles {display:flex;gap:20px;flex-wrap:wrap;margin:16px 0}
+.mcpskins-generator-toggles label,.mcpskins-generator-previews label {display:flex;align-items:center;gap:8px}
+.mcpskins-image-generator input[type=checkbox] {width:18px;height:18px;min-width:18px;padding:0;margin:0;vertical-align:middle}
+.mcpskins-generator-swatch {width:14px;height:14px;border:1px solid var(--color-border);border-radius:3px}
+.mcpskins-generator-previews {display:grid;grid-template-columns:1fr 1fr;gap:20px;margin:14px 0}
+.mcpskins-generator-previews figure {margin:0;min-width:0;overflow-wrap:anywhere}
+.mcpskins-generator-previews figcaption {font-weight:700;margin-bottom:8px}
+.mcpskins-generator-previews img {display:block;max-width:100%;width:100%;height:auto;margin-bottom:12px;border:1px solid var(--color-border);box-sizing:border-box}
+.mcpskins-image-generator .mcpskins-asset-actions {display:flex;gap:8px;margin:16px 0 4px}
+@media(max-width:600px) {.mcpskins-generator-controls {grid-template-columns:repeat(2,minmax(0,1fr))}.mcpskins-generator-previews {grid-template-columns:1fr}}
 .mcpskins-animation {max-height:72vh;overflow:auto;container-type:inline-size;font-size:13px}
 .mcpskins-animation h3 {font-size:14px;font-weight:700;border-top:1px solid var(--color-border);padding-top:12px;margin-top:14px}
 .mcpskins-animation label {display:flex;flex-direction:column;gap:4px;margin:8px 0}
@@ -52,7 +66,9 @@ module.exports = `
 .mcpskins-collection-advanced label {margin:9px 0}
 .mcpskins-collection-odds {border-top:1px solid var(--color-border);padding-top:8px}
 .mcpskins-recent-packs {margin:18px 0 0}
-.mcpskins-recent-packs .mcpskins-new-pack {margin-bottom:14px}
+#mcpskins_pack .button_bar {display:flex;align-items:center;gap:4px}
+#mcpskins_pack .button_bar > .mcpskins-new-pack {margin-left:0;margin-right:auto;background:var(--color-accent);color:var(--color-accent_text)}
+#mcpskins_pack .button_bar > .mcpskins-new-pack:hover {filter:brightness(1.12)}
 .mcpskins-recent-packs h3 {font-size:14px;margin:0 0 8px}
 .mcpskins-recent-scroll {max-height:240px;overflow:auto;border:1px solid var(--color-border);border-radius:3px}
 .mcpskins-recent-packs table {border-collapse:collapse;width:100%;text-align:left;font-size:13px}

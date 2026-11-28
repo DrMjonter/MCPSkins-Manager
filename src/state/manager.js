@@ -13,7 +13,7 @@ class Manager {
         this.duplicateSource = null;
         this.state = {lodFiles:[],collectionOptions:[], settings: settingsFrom(), update: null, ready: false, dirty: false, active: false, root: '', folder: 'Example', namespace: 'example',
             gunPackItems: [], gunPackDirectory: '', gunPackMessage: '', gunPackWarnings: [], packMetadata: {title: 'Pack Name'}, directory: '', rows: [], selectedKey: '', selectedKeys: [], duplicatePending: false, mixed: {}, changedFields: [], draft: emptyDraft(), search: '', rarityFilter: '', collectionFilter: '',
-            health: {status: 'checking', errors: 0, warnings: 0}, customModel: false, rarities: defaultRarities(), sortColumn: 'gun', descending: false, missing: false, warnings: [], previews: [], notice: '', theme: 'Blockbench', weaponNames: {}};
+            health: {status: 'checking', errors: 0, warnings: 0}, iconGenerating:false, customModel: false, rarities: defaultRarities(), sortColumn: 'gun', descending: false, missing: false, warnings: [], previews: [], notice: '', theme: 'Blockbench', weaponNames: {}};
     }
     attach(repository, result = repository.discover()) {
         this.repository = repository;

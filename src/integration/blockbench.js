@@ -1,8 +1,13 @@
 'use strict';
 const {isFile} = require('../storage/files');
+const {hideDefaultParts} = require('./model-visibility');
 
 class BlockbenchBridge {
-    constructor(path) { this.path = path; this.listeners = []; this.pending = null; }
+    constructor(path) { this.path = path; this.listeners = []; this.pending = null; this.visibilityPrepared=new WeakSet(); }
+    prepareVisibility(project) {
+        if(this.visibilityPrepared.has(project))return;
+        hideDefaultParts(project);this.visibilityPrepared.add(project);
+    }
     same(a, b) { return Boolean(a && b) && this.path.resolve(a) === this.path.resolve(b); }
     bindTexture(project, files) {
         const {model, texture, normal, specular} = files;
@@ -44,11 +49,12 @@ class BlockbenchBridge {
             if (this.pending && this.same(this.pending.model, model)) return;
             this.cancelPending();
             if (hasTexture) this.bindTexture(existing, files);
+            this.prepareVisibility(existing);
             return;
         }
         this.cancelPending();
         const content = fs.readFileSync(model, 'utf8').replace(/^\uFEFF/, '');
-        if (hasTexture) {
+        {
             const request = {model, tasks: new Set()};
             this.pending = request;
             const bind = () => {
@@ -56,8 +62,8 @@ class BlockbenchBridge {
                 const project = Project;
                 if (!project || !(this.same(project.export_path, model) || this.same(project.save_path, model))) return;
                 this.cancelPending();
-                try { this.bindTexture(project, files); }
-                catch (error) { Blockbench.showMessageBox({title: 'Could not import skin texture', message: error.message || String(error), buttons: ['OK']}); }
+                try { if(hasTexture)this.bindTexture(project, files);this.prepareVisibility(project); }
+                catch (error) { Blockbench.showMessageBox({title: 'Could not prepare skin model', message: error.message || String(error), buttons: ['OK']}); }
             };
             // Wait for parsing, including a multi-geometry selection dialog. Deferring one
             // tick also allows Blockbench to finish restoring remembered model textures.

@@ -40,6 +40,12 @@ module.exports = function register(nativeRequire) {
                 condition: () => controller.nativeAnimations.canDuplicateCurrentFrame(),
                 click: () => controller.duplicateCurrentFrame()
             }));
+            actions.push(new Action('mcpskins_generate_icons', {
+                name: 'Generate Icons / HUD', description: 'Open the icon and HUD generator for the current skin model.',
+                icon: 'photo_camera', category: 'textures', keybind: new Keybind({key: -1}),
+                condition: () => !controller.manager.state.iconGenerating && !!controller.projectSkin(),
+                click: () => controller.openIconGeneratorFromProject()
+            }));
             MenuBar.addAction(actions[0], 'tools');
             MenuBar.addAction(actions[0], 'file');
             toolbar = new Toolbar('mcpskins_asset_toolbar', {children: ['mcpskins_pack', 'mcpskins_new', 'mcpskins_refresh', 'mcpskins_save', 'mcpskins_discard', 'mcpskins_duplicate_texture_frame']});

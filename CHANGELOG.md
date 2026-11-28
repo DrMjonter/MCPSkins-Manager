@@ -1,5 +1,16 @@
 # MCPSkins Manager
 
+## 1.2.3
+
+### Major Changes
+
+- Added an icon and HUD generator with transparent previews, adjustable sizes, padding, rotation, and optional rarity glow. Saved images directly to the skin's icon and HUD files, with confirmation before replacing existing images.
+
+### Quality of Life
+
+- Added **Generate Icons / HUD** as a toolbar action.
+- Made arms and extended magazines hidden when opening a model.
+
 ## 1.2.2
 
 ### Major Changes
@@ -12,7 +23,7 @@
 - Fixed errors when deleting skins or generating LODs.
 - Added custom statuses with names, colors, and sort order.
 - Added an optional health-check filter for Planned(5) and lower-order statuses.
-- Added a collection dropdown in the Asset Inspector with quick collection creation that preserved unfinished skin edits.
+- Reworked collections manager.
 - Added individual skin deletion with options to keep asset files or remove them along with the entry. Included confirmation and cleanup of variant links and level rewards.
 
 ## 1.2.1

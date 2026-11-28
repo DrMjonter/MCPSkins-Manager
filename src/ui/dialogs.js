@@ -22,6 +22,14 @@ function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {
     };
     const dialog = new Dialog('mcpskins_pack', {
         title: 'MCPSkins Pack', width: 780,
+        buttons: createPack ? ['New Pack', 'Confirm', 'Cancel'] : ['Confirm', 'Cancel'],
+        confirmIndex: createPack ? 1 : 0, cancelIndex: createPack ? 2 : 1,
+        onBuild(object) {
+            if (createPack) object.querySelector('.button_bar > button')?.classList.add('mcpskins-new-pack');
+        },
+        onButton(index) {
+            if (createPack && index === 0) { createPack(submit); return false; }
+        },
         part_order: ['form', 'component', 'lines'],
         component: recentPacksComponent(recents, entry => {
             currentDirectory = entry.directory;
@@ -29,7 +37,7 @@ function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {
             connection = null;
             dialog.setFormValues({pack_directory: entry.directory, pack_namespace: entry.namespace, pack_author: currentAuthor});
             return submit({pack_directory: entry.directory, pack_namespace: entry.namespace}, null);
-        }, createPack ? () => createPack(submit) : null),
+        }),
         form: {
             pack_directory: {label: 'Pack Directory', type: 'folder', value: initial.directory},
             pack_namespace: {label: 'Pack Namespace', type: 'text', value: initial.namespace},
@@ -67,12 +75,11 @@ function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {
     return dialog;
 }
 
-function recentPacksComponent(entries, select, createPack = null) {
+function recentPacksComponent(entries, select) {
     return {
-        data() { return {entries, canCreate: !!createPack}; },
-        methods: {select(entry) { return select(entry); }, createPack() { if (createPack) return createPack(); }},
+        data() { return {entries}; },
+        methods: {select(entry) { return select(entry); }},
         template: `<section class="mcpskins-recent-packs">
-            <button v-if="canCreate" class="mcpskins-new-pack" type="button" @click="createPack">New Pack</button>
             <h3>Recent Packs</h3>
             <div v-if="entries.length" class="mcpskins-recent-scroll"><table>
                 <thead><tr><th>Name</th><th>Author</th><th>Path</th></tr></thead>

@@ -1,4 +1,4 @@
-# MCPSkins Manager v1.2.2
+# MCPSkins Manager v1.2.3
 
 A Blockbench plugin for creating and managing MCPSkins packs. Made to make skin creation a less tedious and annoying process, with less digging through folders and editing JSON by hand.
 
@@ -39,9 +39,21 @@ For bulk edits, **Ctrl/Cmd-click** individual skins or **Shift-click** a range. 
 
 If files are missing, the manager prepares skin-specific copies from the source assets. Existing skin files are kept, so reopening a model won't replace your painting.
 
+Arms and extended-magazine groups start hidden when a model is opened. The standard magazine stays visible. You can show hidden parts again in Blockbench's Outliner; reopening the generator keeps your visibility choices for that project.
+
 The manager looks for TaCZ gun packs in the instance's `tacz` folder and installed LesRaisins JARs in `mods`. Use **Gun Packs...** to change the TaCZ directory or run a rescan. The results show counts for guns, attachments, melee weapons, throwables, consumables, and custom rarities.
 
 **Open Folder** takes you to the item's skin assets and creates the folder if it doesn't exist. The circular-arrow button beside search refreshes the skin list.
+
+## Icons and HUD images
+
+Select a saved skin and click **Generate Icons / HUD** above the texture previews, below the LOD controls on guns. The manager opens its model and renders a transparent side view, then frames a square icon and a 3:1 HUD image. It checks the capture edges and widens the view when needed to keep the full model in frame. Your working camera stays where it was.
+
+Adjust the size, padding, and icon rotation, flip the image if needed, or add a soft glow using the skin's rarity color. The icon starts at 45 degrees. **Refresh Render** picks up changes to the current pose or texture frame, including unsaved painting in the open model.
+
+Choose which images to save, then click **Save Images**. Files use the skin's `_icon.png` and `_hud.png` names. Existing images require confirmation before replacement. Animated images and unsaved edits to the destination textures are protected.
+
+You can also add **Generate Icons / HUD** through Blockbench's toolbar customization or assign it a shortcut. Right-click a toolbar, choose **Customize**, and search for **Generate Icons / HUD**. It opens the generator for the current project's skin in the selected pack.
 
 ## LOD models and textures
 
@@ -53,7 +65,7 @@ The generator keeps the full model's geometry and UVs; it does not simplify the 
 
 ## Animated textures
 
-Save the skin first, then open **Animated Textures (Advanced)** below the texture previews. Choose the texture you want to animate and click **Open Flipbook Editor** to use Blockbench's native frame editing tools. Apply your changes there, then save the texture in Blockbench.
+Save the skin first, then open **Animated Textures (Advanced)** in the texture buttons. Choose the texture you want to animate and click **Open Flipbook Editor** to use Blockbench's native frame editing tools. Apply your changes there, then save the texture in Blockbench.
 
 Already have separate frames? **Import Multiple Frames** combines PNGs such as `_1.png`, `_2.png`, and `_3.png` into one vertical texture strip. Frames must have matching dimensions, and their filenames determine the order. Copies of the source frames stay in a working folder. You can also use **Import Texture Strip** for an existing strip. Native edits won't be overwritten by those imported frame copies.
 

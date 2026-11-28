@@ -46,6 +46,12 @@ module.exports = function register(nativeRequire) {
                 condition: () => controller.nativeAnimations.canDuplicateCurrentFrame(),
                 click: () => controller.duplicateCurrentFrame()
             }));
+            actions.push(new Action('mcpskins_generate_icons', {
+                name: 'Generate Icons / HUD', description: 'Open the icon and HUD generator for the current skin model.',
+                icon: 'photo_camera', category: 'textures', keybind: new Keybind({key: -1}),
+                condition: () => !controller.manager.state.iconGenerating && !!controller.projectSkin(),
+                click: () => controller.openIconGeneratorFromProject()
+            }));
             MenuBar.addAction(actions[0], 'tools');
             MenuBar.addAction(actions[0], 'file');
             toolbar = new Toolbar('mcpskins_asset_toolbar', {children: ['mcpskins_pack', 'mcpskins_new', 'mcpskins_refresh', 'mcpskins_save', 'mcpskins_discard', 'mcpskins_duplicate_texture_frame']});
@@ -93,11 +99,15 @@ const {Manager} = require("src/state/manager.js");
 const {VERSION} = require("src/version.js");
 const {AnimationSession} = require("src/assets/animation.js");
 const {canvasRaster} = require("src/integration/raster.js");
+const {iconRaster} = require("src/integration/icon-raster.js");
+const {renderSkin} = require("src/integration/icon-render.js");
+const {imagePlan,saveImages} = require("src/assets/icon-generator.js");
+const {iconGeneratorComponent} = require("src/ui/icon-generator.js");
 const {animationComponent} = require("src/ui/animation.js");
 const {NativeAnimations,saveNativeMetadata} = require("src/integration/native-animation.js");
 const {UpdateChecker} = require("src/integration/updates.js");
 const {PackPaths, packDirectorySelection} = require("src/domain/paths.js");
-const {clone, equalJSON, defaultColor, emptyDraft, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require("src/domain/skin.js");
+const {clone, equalJSON, defaultColor, emptyDraft, draftFromRow, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require("src/domain/skin.js");
 const {exportInventory,runtimePlan,validateFilename} = require("src/assets/pack-export.js");
 const {ExportSelection} = require("src/state/export.js");
 const {exportComponent} = require("src/ui/export.js");
@@ -143,6 +153,7 @@ class Controller {
         this.manager = new Manager();
         this.updates = new UpdateChecker(VERSION, options);
         this.nativeAnimations = new NativeAnimations(); this.animations = new Map(); this.raster = options.raster || null;
+        this.imageRenderer=options.imageRenderer || renderSkin;this.imageRaster=options.imageRaster || iconRaster;
         this.desktop = new Desktop(nativeRequire);
         this.bridge = new BlockbenchBridge(this.desktop.path);
         this.storage = storage;
@@ -928,6 +939,112 @@ class Controller {
             return this.nativeAnimations.duplicateCurrentFrame(session);
         });
     }
+    projectSkin(project=this.nativeAnimations.get('Project')) {
+        if(!project || !this.manager.state.ready || !this.manager.repository) return null;
+        const paths=this.manager.repository.paths;
+        const candidates=this.manager.state.rows.flatMap(row=>{
+            try {const draft=draftFromRow(row,this.manager.state.rarities);return [{row,draft,...assetSelection(paths,draft)}];}
+            catch {return [];}
+        });
+        const texture=project.mcpskins_asset?.texture;
+        const matches=({folder,id},files)=>{
+            return files.some(file=>this.bridge.same(file,paths.path.join(folder,id+'.png')));
+        };
+        if(texture) {
+            const linked=candidates.find(candidate=>matches(candidate,[texture]));
+            if(linked) return linked.row;
+        }
+        const textures=(project.textures || []).map(t=>t.path).filter(Boolean);
+        const painted=candidates.find(candidate=>matches(candidate,textures));
+        if(painted) return painted.row;
+        const model=candidates.find(({draft,folder,id})=>{
+            return [paths.modelForSkin(draft.weapon,id,draft.kind),paths.path.join(folder,id+'.json'),paths.path.join(folder,id+'.geo.json')]
+                .some(file=>this.bridge.same(file,project.export_path) || this.bridge.same(file,project.save_path));
+        });
+        return model?.row || null;
+    }
+    openIconGeneratorFromProject() {
+        return this.run(async()=>{
+            const project=this.nativeAnimations.get('Project'),row=this.projectSkin(project);
+            if(!row || this.manager.state.iconGenerating) return;
+            await this.select(row);
+            if(this.disposed || this.nativeAnimations.get('Project')!==project || this.manager.selected?.key!==row.key || this.manager.selection.length!==1) return;
+            return this.openIconGenerator();
+        });
+    }
+    openIconGenerator() {
+        if(!this.manager.selected || this.manager.selection.length>1 || this.manager.duplicateSource || this.manager.state.iconGenerating) return;
+        return this.run(async ()=>{
+            const repository=this.manager.repository,selected=this.manager.selected,draft={...this.manager.state.draft};
+            const selection=assetSelection(repository.paths,draft);
+            if(selection.id!==selected.skin.id) throw new Error('Save the skin ID change before generating images.');
+            this.manager.state.iconGenerating=true;
+            try {
+                const files=await this.openModel();
+                if(!files || this.disposed) return;
+                const loaded=await this.nativeAnimations.wait(files.texture,(a,b)=>this.bridge.same(a,b));
+                if(!loaded || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) return;
+                const project=loaded.project,raster=this.imageRaster();
+                const state={id:selection.id,side:'west',iconSize:256,hudHeight:128,angle:45,padding:6,glow:false,strength:35,flip:false,
+                    color:defaultColor(draft.rarity,this.manager.state.rarities),saveIcon:true,saveHud:true,icon:'',hud:'',busy:false,error:'',status:''};
+                let source,images,timer,closed=false;
+                const valid=()=>{
+                    if(closed || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) throw new Error('Reopen the generator for the selected skin.');
+                };
+                const compose=()=>{
+                    clearTimeout(timer);state.error='';state.status='';
+                    try {images=raster.compose(source,state,state.color);state.icon=images.icon.url;state.hud=images.hud.url;return true;}
+                    catch(error) {images=null;state.error=error.message;return false;}
+                };
+                const refresh=()=>{
+                    try {
+                        valid();
+                        if(this.nativeAnimations.get('Project')!==project) throw new Error('Select this skin\'s model tab before refreshing the render.');
+                        source=this.imageRenderer(project,state.side);compose();
+                    } catch(error) {images=null;state.error=error.message;}
+                };
+                const canWrite=plan=>{
+                    valid();
+                    const projects=this.nativeAnimations.get('ModelProject')?.all || [];
+                    if(projects.some(p=>(p.textures || []).some(texture=>texture.saved===false && plan.some(entry=>this.bridge.same(texture.path,entry.file)))))
+                        throw new Error('Save the open icon or HUD texture edits in Blockbench before replacing them.');
+                    for(const session of this.animations.values()) if(plan.some(entry=>this.bridge.same(entry.file,session.texture)) && (session.running || session.state.busy || session.state.dirty))
+                        throw new Error('Finish the pending animation edits before replacing these images.');
+                };
+                const save=async()=>{
+                    if(state.busy) return;
+                    state.busy=true;state.error='';
+                    try {
+                        valid();if(!compose()) return;
+                        const output={...(state.saveIcon?{icon:images.icon.bytes}:{}),...(state.saveHud?{hud:images.hud.bytes}:{})};
+                        const plan=imagePlan(repository.fs,repository.paths,draft,output);canWrite(plan);
+                        const existing=plan.filter(entry=>entry.before);
+                        if(existing.length) {
+                            const choice=await new Promise(resolve=>Blockbench.showMessageBox({title:'Replace Images',message:'Replace these existing images?\n\n'+existing.map(entry=>repository.paths.path.basename(entry.file)).join('\n'),buttons:['Replace','Cancel'],confirm:0,cancel:1},resolve));
+                            if(choice!==0) return;
+                        }
+                        canWrite(plan);saveImages(repository.fs,repository.paths,draft,output,plan);
+                        // Refresh already imported images without selecting or adding textures.
+                        for(const p of this.nativeAnimations.get('ModelProject')?.all || []) for(const texture of p.textures || [])
+                            if(plan.some(entry=>this.bridge.same(entry.file,texture.path)) && typeof texture.fromPath==='function') texture.fromPath(texture.path);
+                        this.updatePreviews();this.updateHealth(true);
+                        state.status='Saved '+plan.map(entry=>repository.paths.path.basename(entry.file)).join(' and ')+'.';
+                    } catch(error) {state.error=error.message;}
+                    finally {state.busy=false;}
+                };
+                const close=()=>{if(state.busy)return false;closed=true;clearTimeout(timer);source=null;images=null;this.dialogs.delete(dialog);};
+                this.removeDialog('mcpskins_icon_generator');
+                const dialog=new Dialog('mcpskins_icon_generator',{title:'Generate Icons / HUD',width:800,buttons:['Close'],confirmIndex:0,cancelIndex:0,onConfirm:close,onCancel:close,
+                    component:iconGeneratorComponent(state,{refresh,save,edit:(key,value)=>{
+                        if(state.busy)return;
+                        state[key]=value;state.status='';
+                        if(key==='side') refresh();
+                        else if(key!=='saveIcon' && key!=='saveHud') {clearTimeout(timer);timer=setTimeout(()=>{if(!closed && !this.disposed)compose();},120);}
+                    }})});
+                this.dialogs.add(dialog);refresh();dialog.show();return dialog;
+            } finally {this.manager.state.iconGenerating=false;}
+        });
+    }
     openAnimatedTextures() {
         if (!this.manager.selected || this.manager.selection.length > 1 || this.manager.duplicateSource) return;
         return this.run(async () => {
@@ -1205,7 +1322,7 @@ class Manager {
         this.duplicateSource = null;
         this.state = {lodFiles:[],collectionOptions:[], settings: settingsFrom(), update: null, ready: false, dirty: false, active: false, root: '', folder: 'Example', namespace: 'example',
             gunPackItems: [], gunPackDirectory: '', gunPackMessage: '', gunPackWarnings: [], packMetadata: {title: 'Pack Name'}, directory: '', rows: [], selectedKey: '', selectedKeys: [], duplicatePending: false, mixed: {}, changedFields: [], draft: emptyDraft(), search: '', rarityFilter: '', collectionFilter: '',
-            health: {status: 'checking', errors: 0, warnings: 0}, customModel: false, rarities: defaultRarities(), sortColumn: 'gun', descending: false, missing: false, warnings: [], previews: [], notice: '', theme: 'Blockbench', weaponNames: {}};
+            health: {status: 'checking', errors: 0, warnings: 0}, iconGenerating:false, customModel: false, rarities: defaultRarities(), sortColumn: 'gun', descending: false, missing: false, warnings: [], previews: [], notice: '', theme: 'Blockbench', weaponNames: {}};
     }
     attach(repository, result = repository.discover()) {
         this.repository = repository;
@@ -1920,7 +2037,7 @@ module.exports = {SETTINGS, themes, PREVIEW_SIZES, settingsFrom};
 },
 "src/version.js": function(module, exports, require) {
 'use strict';
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const PLUGIN_TITLE = 'MCPSkins Manager v' + VERSION;
 module.exports = {VERSION, PLUGIN_TITLE};
 
@@ -2227,6 +2344,672 @@ function canvasRaster(environment={}) {
     };
 }
 module.exports={canvasRaster};
+
+},
+"src/integration/icon-raster.js": function(module, exports, require) {
+'use strict';
+const {alphaBounds,fitImage,generatorOptions}=require("src/assets/icon-generator.js");
+
+function iconRaster(doc=globalThis.document) {
+    const canvas=(width,height)=>{const c=doc.createElement('canvas');c.width=width;c.height=height;if(!c.getContext('2d'))throw new Error('Canvas rendering is unavailable.');return c;};
+    const crop=source=>{
+        const ctx=source.getContext('2d'),b=alphaBounds(ctx.getImageData(0,0,source.width,source.height).data,source.width,source.height);
+        const c=canvas(b.width,b.height);c.getContext('2d').drawImage(source,b.x,b.y,b.width,b.height,0,0,b.width,b.height);return c;
+    };
+    const oriented=(source,angle,flip)=>{
+        const radians=angle*Math.PI/180,cos=Math.abs(Math.cos(radians)),sin=Math.abs(Math.sin(radians));
+        const c=canvas(Math.ceil(source.width*cos+source.height*sin)+2,Math.ceil(source.width*sin+source.height*cos)+2),ctx=c.getContext('2d');
+        ctx.translate(c.width/2,c.height/2);ctx.rotate(radians);ctx.scale(flip?-1:1,1);ctx.drawImage(source,-source.width/2,-source.height/2);return crop(c);
+    };
+    const framed=(source,width,height,padding)=>{
+        const c=canvas(width,height),ctx=c.getContext('2d'),fit=fitImage(source.width,source.height,width,height,padding);
+        ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';ctx.drawImage(source,fit.x,fit.y,fit.width,fit.height);return c;
+    };
+    const encode=c=>{
+        const url=c.toDataURL('image/png'),raw=atob(url.split(',')[1]);
+        return {url,bytes:Uint8Array.from(raw,char=>char.charCodeAt(0)),width:c.width,height:c.height};
+    };
+    return {crop,compose(source,values,color) {
+        const o=generatorOptions(values),base=crop(source),radius=o.iconSize*.018;
+        const hud=framed(oriented(base,0,o.flip),o.hudHeight*3,o.hudHeight,o.hudHeight*o.padding/100);
+        const icon=framed(oriented(base,o.angle,o.flip),o.iconSize,o.iconSize,Math.max(o.iconSize*o.padding/100,o.glow?radius*3:0));
+        if(o.glow && o.strength>0) {
+            if(!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('The rarity glow needs a valid rarity color.');
+            const mask=canvas(o.iconSize,o.iconSize),ctx=mask.getContext('2d');
+            ctx.drawImage(icon,0,0);ctx.globalCompositeOperation='source-in';ctx.fillStyle=color;ctx.fillRect(0,0,mask.width,mask.height);
+            const result=canvas(o.iconSize,o.iconSize),r=result.getContext('2d');
+            r.filter='blur('+radius+'px)';r.globalAlpha=o.strength/100;r.drawImage(mask,0,0);
+            r.filter='none';r.globalAlpha=1;r.drawImage(icon,0,0);return {icon:encode(result),hud:encode(hud)};
+        }
+        return {icon:encode(icon),hud:encode(hud)};
+    }};
+}
+module.exports={iconRaster};
+
+},
+"src/assets/icon-generator.js": function(module, exports, require) {
+'use strict';
+const {assetSelection}=require("src/assets/preparation.js");
+const {pngSize,writeBundle}=require("src/assets/animation.js");
+const {assertNoSymbolicLinks,isFile,readJSON}=require("src/storage/files.js");
+const stamp=(fs,file)=>{if(!isFile(fs,file))return '';const s=fs.statSync(file);return s.size+':'+s.mtimeMs+':'+s.ctimeMs;};
+
+function alphaBounds(data,width,height) {
+    let left=width,top=height,right=-1,bottom=-1;
+    for(let y=0;y<height;y++) for(let x=0;x<width;x++) if(data[(y*width+x)*4+3]>0) {
+        left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+    }
+    if(right<left) throw new Error('The render is empty. Check that the model and its texture are visible.');
+    return {x:left,y:top,width:right-left+1,height:bottom-top+1};
+}
+function fitImage(width,height,canvasWidth,canvasHeight,padding) {
+    const scale=Math.min((canvasWidth-2*padding)/width,(canvasHeight-2*padding)/height);
+    if(!Number.isFinite(scale) || scale<=0) throw new Error('Padding leaves no room for the image.');
+    return {x:(canvasWidth-width*scale)/2,y:(canvasHeight-height*scale)/2,width:width*scale,height:height*scale};
+}
+function generatorOptions(value={}) {
+    const number=(key,fallback,min,max)=>{
+        const n=Number(value[key]??fallback);
+        if(!Number.isFinite(n) || n<min || n>max) throw new Error(key+' must be between '+min+' and '+max+'.');
+        return n;
+    };
+    const iconSize=number('iconSize',256,64,1024),hudHeight=number('hudHeight',128,32,512);
+    if(!Number.isInteger(iconSize) || !Number.isInteger(hudHeight)) throw new Error('Image sizes must be whole numbers.');
+    return {iconSize,hudHeight,angle:number('angle',45,-180,180),padding:number('padding',6,0,25),
+        glow:!!value.glow,strength:number('strength',35,0,100),flip:!!value.flip};
+}
+function imagePlan(fs,paths,draft,images) {
+    const {folder,id}=assetSelection(paths,draft),entries=[];
+    for(const kind of ['icon','hud']) if(images[kind]) {
+        const bytes=images[kind],size=pngSize(bytes),file=paths.path.join(folder,id+'_'+kind+'.png');
+        if(kind==='icon'?size.width!==size.height:size.width!==size.height*3) throw new Error('Generated '+kind+' has an invalid aspect ratio.');
+        for(const target of [file,file+'.animation.tmp',file+'.mcmeta',paths.path.join(folder,id+'_'+kind+'_frames')]) assertNoSymbolicLinks(fs,paths.path,paths.pack,target);
+        if(fs.existsSync(file) && !isFile(fs,file)) throw new Error('The image path is not a file: '+file);
+        if(fs.existsSync(paths.path.join(folder,id+'_'+kind+'_frames')) || (isFile(fs,file+'.mcmeta') && readJSON(fs,file+'.mcmeta').animation))
+            throw new Error('This '+kind+' has animation data. Use the animation tools instead of replacing it with a static image.');
+        entries.push({file,bytes,before:stamp(fs,file)});
+    }
+    if(!entries.length) throw new Error('Select at least one image to save.');
+    return entries;
+}
+function saveImages(fs,paths,draft,images,plan) {
+    const current=imagePlan(fs,paths,draft,images);
+    if(!plan || current.length!==plan.length || current.some((entry,index)=>entry.file!==plan[index].file || entry.before!==plan[index].before))
+        throw new Error('The image files changed. Review the previews and try saving again.');
+    fs.mkdirSync(paths.path.dirname(current[0].file),{recursive:true});
+    writeBundle(fs,current.map(entry=>[entry.file,entry.bytes]));
+    return current.map(entry=>entry.file);
+}
+module.exports={alphaBounds,fitImage,generatorOptions,imagePlan,saveImages};
+
+},
+"src/assets/preparation.js": function(module, exports, require) {
+'use strict';
+const {basename, slugify, isObject} = require("src/domain/skin.js");
+const {readJSON, isFile, isDirectory} = require("src/storage/files.js");
+const {parseJSONC} = require("src/gunpacks/jsonc.js");
+const {modelOutput,modelKey} = require("src/gunpacks/catalog.js");
+const {animationCopies} = require("src/assets/animation.js");
+
+function assetSelection(paths, draft) {
+    const folder = paths.textures(draft.weapon);
+    const gun = basename(draft.weapon.trim().toLowerCase());
+    const id = draft.id.trim().toLowerCase() || (draft.label.trim() ? `${gun}_${slugify(draft.label.trim())}` : '');
+    if (!/^[a-z0-9_]+$/.test(id)) throw new Error('Select a skin or enter a valid skin name/ID first.');
+    return {folder, gun, id};
+}
+
+function modelForWeapon(fs, path, folder, gun) {
+    for (const name of [`${gun}_geo.json`, `${gun}.geo.json`]) {
+        const filename = path.join(folder, name);
+        if (isFile(fs, filename)) return filename;
+    }
+    for (const name of fs.readdirSync(folder).filter(n => n.endsWith('.json')).sort()) {
+        if (name.startsWith('.') || name.slice(0, -5).endsWith('_skins')) continue;
+        const filename = path.join(folder, name);
+        try {
+            const data = readJSON(fs, filename);
+            if (isObject(data) && Object.hasOwn(data, 'minecraft:geometry')) return filename;
+        } catch { /* Continue past unrelated or malformed JSON. */ }
+    }
+    throw new Error(`No Bedrock geometry JSON found in ${folder}`);
+}
+
+function copyMissing(fs, source, output, created) {
+    if (fs.existsSync(output)) return;
+    try {
+        // COPYFILE_EXCL is 1; the scoped Blockbench filesystem does not expose constants.
+        fs.copyFileSync(source, output, 1);
+        created.push(output);
+    } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+    }
+}
+
+function modelForEditing(fs, paths, draft, source = null, custom = false) {
+    const {folder, id} = assetSelection(paths, draft);
+    const reference = paths.path.join(folder, id + '.geo.json');
+    if (source && source.editorOnly) {
+        if (custom) throw new Error('Custom geometry overrides are not supported for this item type.');
+        return reference;
+    }
+    const canonical = source ? modelOutput(paths, source.modelRef, id) : paths.modelForSkin(draft.weapon, id, draft.kind);
+    if (custom && !canonical) throw new Error('Scan the weapon source pack before enabling a custom model.');
+    return canonical && (custom || isFile(fs, canonical)) ? canonical : reference;
+}
+
+function prepareSkin(fs, paths, draft, source = null, options = {}) {
+    if (source) return prepareFromGunPack(fs, paths, draft, source, options);
+    const {folder, gun, id} = assetSelection(paths, draft);
+    const path = paths.path;
+    if (!isDirectory(fs, folder)) throw new Error(`Texture folder does not exist: ${folder}`);
+    const texture = path.join(folder, `${id}.png`);
+    let model = paths.modelForSkin(draft.weapon, id, draft.kind);
+    if (!isFile(fs, model)) model = null;
+    for (const name of [`${id}.json`, `${id}.geo.json`]) {
+        const candidate = path.join(folder, name);
+        if (!model && isFile(fs, candidate)) { model = candidate; break; }
+    }
+    let sourceModel;
+    if (!model) {
+        if (!id.startsWith(gun + '_') || id === gun + '_') throw new Error('The skin ID must start with the weapon basename and an underscore.');
+        sourceModel = modelForWeapon(fs, path, folder, gun);
+        model = path.join(folder, `${id}.geo.json`);
+        if (path.resolve(sourceModel) === path.resolve(model)) throw new Error('Could not distinguish base geometry from skin geometry.');
+    }
+    const sourceTexture = path.join(folder, `${gun}.png`);
+    if (!isFile(fs, texture) && !isFile(fs, sourceTexture)) throw new Error(`Missing skin texture ${id}.png and default texture ${gun}.png in ${folder}`);
+    const created = [];
+    const copies = sourceModel ? [[sourceModel, model], [sourceTexture, texture]] : [[sourceTexture, texture]];
+    for (const [source, output] of copies) copyMissing(fs, source, output, created);
+    // Give each skin independent maps; never import shared defaults for editing.
+    const maps = {};
+    for (const [kind, suffix] of [['normal', '_n'], ['specular', '_s']]) {
+        const output = path.join(folder, `${id}${suffix}.png`);
+        const source = path.join(folder, `${gun}${suffix}.png`);
+        const enabled = kind === 'normal' ? options.createNormal !== false : options.createSpecular !== false;
+        if (enabled && isFile(fs, source)) copyMissing(fs, source, output, created);
+        maps[kind] = isFile(fs, output) ? output : null;
+    }
+    if (options.customModel) {
+        const canonical = modelForEditing(fs, paths, draft, null, true);
+        fs.mkdirSync(path.dirname(canonical), {recursive:true});
+        copyMissing(fs, model, canonical, created);
+        model = canonical;
+    }
+    return {model, texture, ...maps, created};
+}
+
+function prepareFromGunPack(fs, paths, draft, source, options = {}) {
+    const {folder, gun, id} = assetSelection(paths, draft), path = paths.path;
+    const model = modelForEditing(fs, paths, draft, source, !!options.customModel);
+    const texture = path.join(folder, id + '.png');
+    const pending = [];
+    const add = (filename, read) => {
+        if (fs.existsSync(filename)) {
+            if (!isFile(fs, filename)) throw new Error('Asset destination is not a file: ' + filename);
+            return;
+        }
+        const bytes = read();
+        if (bytes !== null && bytes !== undefined) pending.push([filename, bytes]);
+    };
+    add(model, () => {
+        const legacy = [path.join(folder, id + '.json'), path.join(folder, id + '.geo.json')].find(file => isFile(fs, file));
+        const data = parseJSONC((legacy ? fs.readFileSync(legacy) : source.model()).toString('utf8'));
+        if (!isObject(data) || !Array.isArray(data['minecraft:geometry']) || !data['minecraft:geometry'].length) throw new Error('The source is not a Bedrock geometry model.');
+        return JSON.stringify(data, null, 2) + '\n';
+    });
+    add(texture, () => {
+        const legacy = path.join(folder, gun + '.png');
+        return isFile(fs, legacy) ? fs.readFileSync(legacy) : source.texture();
+    });
+    for (const [kind, suffix] of [['normal', '_n'], ['specular', '_s'], ['icon', '_icon'], ['hud', '_hud'], ['hud_empty', '_hud_empty'], ['lod', '_lod']]) {
+        if ((kind === 'normal' && options.createNormal === false) || (kind === 'specular' && options.createSpecular === false)) continue;
+        if (draft.kind !== 'gun' && kind.startsWith('hud')) continue;
+        add(path.join(folder, id + suffix + '.png'), () => {
+            const legacy = path.join(folder, gun + suffix + '.png');
+            return isFile(fs, legacy) ? fs.readFileSync(legacy) : source[kind] ? source[kind]() : null;
+        });
+    }
+    if (source.animation) add(texture + '.mcmeta', () => source.animation('.mcmeta'));
+    // Read and validate every source first, then create independent, exclusive copies.
+    const created = [];
+    try {
+        for (const [filename, bytes] of pending) {
+            fs.mkdirSync(path.dirname(filename), {recursive: true});
+            fs.writeFileSync(filename, bytes, {flag: 'wx'});
+            created.push(filename);
+        }
+    } catch (error) {
+        for (const filename of created.reverse()) fs.unlinkSync(filename);
+        throw error;
+    }
+    return {model, texture, normal: isFile(fs, path.join(folder, id + '_n.png')) ? path.join(folder, id + '_n.png') : null,
+        specular: isFile(fs, path.join(folder, id + '_s.png')) ? path.join(folder, id + '_s.png') : null, created};
+}
+
+function duplicateAssets(fs, paths, sourceDraft, targetDraft) {
+    const source = assetSelection(paths, sourceDraft), target = assetSelection(paths, targetDraft);
+    if (source.folder !== target.folder || source.id === target.id) throw new Error('Choose a different skin ID for the duplicate.');
+    const copies = [];
+    for (const extension of ['.json', '.geo.json', '.png', '_n.png', '_s.png', '_hud.png', '_icon.png', '_hud_empty.png', '_lod.png', '_lod_n.png','_lod_s.png', '.png.mcmeta', '_n.png.mcmeta', '_s.png.mcmeta', '_hud.png.mcmeta', '_hud_empty.png.mcmeta', '_icon.png.mcmeta', '_lod.png.mcmeta','_lod_n.png.mcmeta','_lod_s.png.mcmeta']) {
+        const from = paths.path.join(source.folder, source.id + extension), to = paths.path.join(target.folder, target.id + extension);
+        if (fs.existsSync(to)) throw new Error(`Duplicate asset already exists: ${to}`);
+        if (isFile(fs, from)) copies.push([from, to]);
+    }
+    const sourceModel = paths.modelForSkin(sourceDraft.weapon, source.id, sourceDraft.kind);
+    const targetModel = paths.modelForSkin(targetDraft.weapon, target.id, targetDraft.kind);
+    if (targetModel && fs.existsSync(targetModel)) throw new Error('Duplicate model already exists: ' + targetModel);
+    if (sourceModel && targetModel && isFile(fs, sourceModel)) copies.push([sourceModel, targetModel]);
+    if(sourceDraft.kind==='gun') {
+        const key=modelKey(sourceDraft.weapon,sourceDraft.kind),reference=Object.hasOwn(paths.lodReferences,key)?paths.lodReferences[key]:sourceDraft.weapon.startsWith('tacz:')?'tacz:gun/lod/'+source.gun:null;
+        if(typeof reference==='string') {
+            const from=modelOutput(paths,reference,source.id),to=modelOutput(paths,reference,target.id);
+            if(fs.existsSync(to))throw new Error('Duplicate LOD model already exists: '+to);
+            if(isFile(fs,from))copies.push([from,to]);
+        }
+    }
+    const frames = animationCopies(fs, paths, source, target);
+    const created = [];
+    try {
+        for (const [from, to] of copies) { fs.mkdirSync(paths.path.dirname(to), {recursive: true}); fs.copyFileSync(from, to, 1); created.push(to); }
+        for (const [file, bytes] of frames) { fs.mkdirSync(paths.path.dirname(file), {recursive: true}); fs.writeFileSync(file, bytes, {flag: 'wx'}); created.push(file); }
+    } catch (error) {
+        for (const file of created) fs.unlinkSync(file);
+        throw error;
+    }
+    return created;
+}
+
+module.exports = {assetSelection, modelForWeapon, modelForEditing, prepareSkin, duplicateAssets};
+
+},
+"src/gunpacks/jsonc.js": function(module, exports, require) {
+'use strict';
+
+// Read gun-pack JSON comments and trailing commas without evaluating code.
+function parseJSONC(text) {
+    text = text.replace(/^\uFEFF/, '');
+    let clean = '', quoted = false, escaped = false;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i], next = text[i + 1];
+        if (quoted) {
+            clean += c;
+            if (escaped) escaped = false;
+            else if (c === '\\') escaped = true;
+            else if (c === '"') quoted = false;
+        } else if (c === '"') { quoted = true; clean += c; }
+        else if (c === '/' && next === '/') { while (i < text.length && text[i] !== '\n') i++; clean += '\n'; }
+        else if (c === '/' && next === '*') {
+            i += 2;
+            while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) { clean += text[i] === '\n' ? '\n' : ' '; i++; }
+            if (i >= text.length) throw new Error('Unclosed JSON comment.');
+            i++; clean += ' ';
+        } else clean += c;
+    }
+    let output = ''; quoted = false; escaped = false;
+    for (let i = 0; i < clean.length; i++) {
+        const c = clean[i];
+        if (!quoted && c === ',') {
+            let next = i + 1;
+            while (next < clean.length && /\s/.test(clean[next])) next++;
+            if (clean[next] === '}' || clean[next] === ']') continue;
+        }
+        output += c;
+        if (quoted && escaped) escaped = false;
+        else if (quoted && c === '\\') escaped = true;
+        else if (c === '"') quoted = !quoted;
+    }
+    return JSON.parse(output, (_key, value) => {
+        if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) throw new Error('JSON contains an unsafe number.');
+        return value;
+    });
+}
+
+module.exports = {parseJSONC};
+
+},
+"src/gunpacks/catalog.js": function(module, exports, require) {
+'use strict';
+const {parseJSONC} = require("src/gunpacks/jsonc.js");
+const {ArchiveCache, ZipPack, safeEntry, MAX_ENTRY} = require("src/gunpacks/archive.js");
+const {isDirectory} = require("src/storage/files.js");
+const {GUN_NAMES} = require("src/domain/constants.js");
+
+function resourcePath(reference, category, extension) {
+    if (typeof reference !== 'string' || !/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(reference)) throw new Error('Invalid gun-pack resource reference: ' + reference);
+    const [namespace, value] = reference.split(':');
+    if (!safeEntry(namespace) || !safeEntry(value)) throw new Error('Unsafe resource reference: ' + reference);
+    const path = value.endsWith(extension) ? value : value + extension;
+    return 'assets/' + namespace + '/' + category + '/' + path;
+}
+function modelOutput(paths, reference, id) {
+    const resource = resourcePath(reference, 'geo_models', '.json');
+    if (!/^[a-z0-9_]+$/.test(id)) throw new Error('Invalid skin ID for model output.');
+    return paths.inside(paths.folder, ...resource.slice(0, -5).split('/')) + '__skin_' + id + '.json';
+}
+const modelKey = (weapon, kind = 'gun') => kind + ':' + weapon.trim().toLowerCase();
+
+class SourceConflict extends Error {
+    constructor(resource, candidates) {
+        super('More than one gun pack provides ' + resource + '. Choose its source.');
+        this.resource = resource;
+        this.candidates = candidates.map(candidate => ({id: candidate.source.id, name: candidate.source.name}));
+    }
+}
+class GunPackCatalog {
+    constructor(fs, path, directory, inflate, choices = {}, addonSources = []) {
+        this.fs = fs; this.path = path; this.directory = path.resolve(directory); this.inflate = inflate;
+        this.choices = {...choices}; this.providers = new Map(); this.items = []; this.warnings = []; this.sources = [];
+        this.archives = new ArchiveCache(fs);
+        this.addonSources = addonSources; this.addonArchives = [];
+    }
+    dispose() { this.archives.clear(); this.addonArchives.forEach(cache => cache.clear()); this.addonArchives = []; this.providers.clear(); this.items = []; this.sources = []; }
+    scan() {
+        const hasDirectory = isDirectory(this.fs, this.directory);
+        if (!hasDirectory && !this.addonSources.length) throw new Error('TaCZ gun-pack directory does not exist: ' + this.directory);
+        const entries = hasDirectory ? this.fs.readdirSync(this.directory).sort() : [];
+        const roots = entries.includes('assets') || entries.includes('data') ? [''] : entries.filter(name => !name.startsWith('.'));
+        for (const name of roots) {
+            const filename = this.path.join(this.directory, name);
+            try {
+                if (isDirectory(this.fs, filename)) this.addFolder(filename);
+                else if (/\.zip$/i.test(name)) this.addZip(filename);
+            } catch (error) { this.warnings.push(name + ': ' + error.message); }
+        }
+        for (const source of this.addonSources) {
+            try { this.addZip(source.filename, source.fs, source.addon); }
+            catch (error) { this.warnings.push(this.path.basename(source.filename) + ': ' + error.message); }
+        }
+        for (const [resource, candidates] of this.providers) {
+            const match = /^data\/([^/]+)\/index\/(guns|attachments|melee|throwables?|consumables?)\/(.+)\.json$/.exec(resource);
+            if (!match) continue;
+            const id = match[1] + ':' + match[3], kind = {guns: 'gun', attachments: 'attachment', melee: 'melee', throwable: 'throwable', throwables: 'throwable', consumable: 'consumable', consumables: 'consumable'}[match[2]];
+            try {
+                const candidate = candidates[0], data = parseJSONC(this.read(candidate).toString('utf8'));
+                const language = this.providers.get('assets/' + match[1] + '/lang/en_us.json');
+                let name = typeof data.name === 'string' ? data.name : '';
+                if (language) {
+                    try {
+                        const entry = language.find(entry => entry.source === candidate.source) || language[0];
+                        name = parseJSONC(this.read(entry).toString('utf8'))[name] || name;
+                    } catch { /* A missing translation does not block discovery. */ }
+                }
+                if (kind === 'gun' && id.startsWith('tacz:') && Object.hasOwn(GUN_NAMES, id.slice(5))) name = GUN_NAMES[id.slice(5)];
+                if (typeof name !== 'string' || !name || name.includes('.')) name = match[3].split('/').pop().replace(/_/g, ' ');
+                if (!this.items.some(item => item.id === id && item.kind === kind)) this.items.push({id, kind, name, resource});
+            } catch (error) { this.warnings.push(resource + ': ' + error.message); }
+        }
+        this.items.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+        this.archives.clear(); this.addonArchives.forEach(cache => cache.clear());
+        return this;
+    }
+    register(source, resource, entry) {
+        if (!/^(assets|data)\//.test(resource) || !safeEntry(resource)) return;
+        if (!this.providers.has(resource)) this.providers.set(resource, []);
+        this.providers.get(resource).push({source, entry});
+    }
+    addFolder(filename) {
+        const source = {id: filename, name: this.path.basename(filename), type: 'folder'};
+        const files = []; let count = 0;
+        const walk = (directory, relative, depth) => {
+            if (depth > 32) throw new Error('Gun-pack folder is nested too deeply.');
+            for (const name of this.fs.readdirSync(directory).sort()) {
+                if (name.startsWith('.')) continue;
+                if (++count > 100000) throw new Error('Gun pack contains too many files.');
+                const full = this.path.join(directory, name), resource = relative ? relative + '/' + name : name;
+                if (!safeEntry(resource)) continue;
+                if (isDirectory(this.fs, full)) walk(full, resource, depth + 1);
+                else files.push(resource);
+            }
+        };
+        for (const category of ['data', 'assets']) if (isDirectory(this.fs, this.path.join(filename, category))) walk(this.path.join(filename, category), category, 0);
+        if (!files.length) return;
+        this.sources.push(source);
+        for (const resource of files) this.register(source, resource, this.path.join(filename, ...resource.split('/')));
+    }
+    addZip(filename, fs = this.fs, addon = '') {
+        const cache = fs === this.fs ? this.archives : new ArchiveCache(fs);
+        if (cache !== this.archives) this.addonArchives.push(cache);
+        const zip = new ZipPack(cache, filename, this.inflate);
+        const source = {id: filename, name: this.path.basename(filename), type: 'zip', zip, addon};
+        const seen = new Set(), entries = [];
+        for (const entry of zip.entries.keys()) {
+            const match = /^(?:[^/]+\/)?((?:assets|data)\/.+)$/.exec(entry);
+            if (!match) continue;
+            if (seen.has(match[1])) throw new Error('Archive contains duplicate resource roots.');
+            seen.add(match[1]); entries.push([match[1], entry]);
+        }
+        if (!entries.length) return;
+        this.sources.push(source);
+        for (const [resource, entry] of entries) this.register(source, resource, entry);
+    }
+    read(candidate) {
+        if (candidate.source.type === 'zip') return candidate.source.zip.read(candidate.entry);
+        if (this.fs.statSync(candidate.entry).size > MAX_ENTRY) throw new Error('Gun-pack asset exceeds the 64 MB limit.');
+        return this.fs.readFileSync(candidate.entry);
+    }
+    select(resource, preferred = null, optional = false) {
+        const candidates = this.providers.get(resource) || [];
+        if (!candidates.length) {
+            if (optional) return null;
+            throw new Error('Gun-pack resource not found: ' + resource);
+        }
+        const selected = candidates.find(candidate => candidate.source.id === this.choices[resource])
+            || candidates.find(candidate => candidate.source.id === preferred);
+        if (selected) return selected;
+        if (candidates.length === 1) return candidates[0];
+        const first = this.read(candidates[0]);
+        if (candidates.slice(1).every(candidate => {
+            const bytes = this.read(candidate);
+            return bytes.length === first.length && bytes.every((byte, i) => byte === first[i]);
+        })) return candidates[0];
+        throw new SourceConflict(resource, candidates);
+    }
+    resolve(weapon, kind = 'gun') {
+        const displayFolder = {gun: 'guns', attachment: 'attachments', melee: 'melee', throwable: 'throwable', consumable: 'consumable'};
+        if (!Object.hasOwn(displayFolder, kind)) return null;
+        const editorOnly = !['gun', 'attachment'].includes(kind);
+        const item = this.items.find(item => item.id === weapon.trim().toLowerCase() && item.kind === kind);
+        if (!item) return null;
+        const index = this.select(item.resource), data = parseJSONC(this.read(index).toString('utf8'));
+        const displayReference = editorOnly && data.display === undefined ? item.id : data.display;
+        const displayResource = resourcePath(displayReference, 'display/' + displayFolder[kind], '.json');
+        const displayEntry = this.select(displayResource, index.source.id);
+        let display;
+        try { display = parseJSONC(this.read(displayEntry).toString('utf8')); }
+        catch (error) { throw new Error('Cannot read ' + displayResource + ' from ' + displayEntry.source.name + ': ' + error.message); }
+        const get = (reference, category, extension, optional = false) => reference ? this.select(resourcePath(reference, category, extension), displayEntry.source.id, optional) : null;
+        const model = get(display.model, 'geo_models', '.json'), texture = get(display.texture, 'textures', '.png');
+        if (!model || !texture) throw new Error((kind === 'attachment' ? 'This attachment has no standalone model and UV texture to open. ' : 'Item display must define a model and texture. ') + displayResource);
+        const texturePath = resourcePath(display.texture, 'textures', '.png');
+        const read = entry => entry ? this.read(entry) : null;
+        return {modelRef: display.model, lodModelRef:kind==='gun' && display.lod ? display.lod.model || null : null, editorOnly, source: index.source.name, model: () => read(model), texture: () => read(texture),
+            normal: () => read(this.select(texturePath.slice(0, -4) + '_n.png', texture.source.id, true)),
+            specular: () => read(this.select(texturePath.slice(0, -4) + '_s.png', texture.source.id, true)),
+            icon: () => read(get(editorOnly ? display.slot_texture || display.slot : display.slot, 'textures', '.png', true)),
+            hud: () => kind === 'gun' ? read(get(display.hud, 'textures', '.png', true)) : null,
+            hud_empty: () => kind === 'gun' ? read(get(display.hud_empty, 'textures', '.png', true)) : null,
+            lod: () => read(get(display.lod && display.lod.texture, 'textures', '.png', true)),
+            animation: suffix => read(this.select(texturePath + suffix, texture.source.id, true))};
+    }
+}
+module.exports = {GunPackCatalog, SourceConflict, resourcePath, modelOutput, modelKey};
+
+},
+"src/gunpacks/archive.js": function(module, exports, require) {
+'use strict';
+
+const MAX_ARCHIVE = 256 * 1024 * 1024;
+const MAX_ENTRY = 64 * 1024 * 1024;
+const crcTable = Array.from({length: 256}, (_, n) => {
+    for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1;
+    return n >>> 0;
+});
+function crc32(bytes) {
+    let crc = 0xFFFFFFFF;
+    for (const byte of bytes) crc = crcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function safeEntry(name) {
+    return typeof name === 'string' && name.length > 0 && !/[\\\0:]/.test(name)
+        && !name.startsWith('/') && name.split('/').every(part => part && part !== '.' && part !== '..');
+}
+
+// Scoped Blockbench fs exposes whole-file reads, not file descriptors. Retain
+// only the most recently used archive rather than every pack's compressed data.
+class ArchiveCache {
+    constructor(fs) { this.fs = fs; this.clear(); }
+    clear() { this.filename = ''; this.bytes = null; this.signature = ''; }
+    read(filename, signature) {
+        const stat = this.fs.statSync(filename), current = stat.size + ':' + stat.mtimeMs;
+        if (signature && current !== signature) throw new Error('Gun pack changed; Rescan Gun Packs before opening assets.');
+        if (stat.size > MAX_ARCHIVE) throw new Error('Gun-pack archive exceeds the 256 MB limit. Unpack it to use it.');
+        if (this.filename !== filename || this.signature !== current) {
+            this.bytes = this.fs.readFileSync(filename); this.filename = filename; this.signature = current;
+        }
+        return this.bytes;
+    }
+}
+class ZipPack {
+    constructor(cache, filename, inflate) {
+        this.cache = cache; this.filename = filename; this.inflate = inflate; this.entries = new Map();
+        const bytes = cache.read(filename); this.signature = cache.signature;
+        let end = -1;
+        for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+            if (bytes.readUInt32LE(i) === 0x06054B50 && i + 22 + bytes.readUInt16LE(i + 20) === bytes.length) { end = i; break; }
+        }
+        if (end < 0) throw new Error('Invalid ZIP directory.');
+        const count = bytes.readUInt16LE(end + 10), size = bytes.readUInt32LE(end + 12), start = bytes.readUInt32LE(end + 16);
+        if (count === 65535 || start === 0xFFFFFFFF || size === 0xFFFFFFFF || bytes.readUInt16LE(end + 4) || bytes.readUInt16LE(end + 6)) throw new Error('ZIP64 and multipart ZIPs are unsupported. Unpack this gun pack.');
+        if (start + size > end) throw new Error('Invalid ZIP directory bounds.');
+        let offset = start;
+        for (let i = 0; i < count; i++) {
+            if (offset + 46 > start + size || bytes.readUInt32LE(offset) !== 0x02014B50) throw new Error('Invalid ZIP directory entry.');
+            const length = bytes.readUInt16LE(offset + 28), extra = bytes.readUInt16LE(offset + 30), comment = bytes.readUInt16LE(offset + 32);
+            const next = offset + 46 + length + extra + comment;
+            if (next > start + size) throw new Error('Invalid ZIP entry bounds.');
+            const name = bytes.subarray(offset + 46, offset + 46 + length).toString('utf8');
+            if (!name.endsWith('/')) {
+                if (!safeEntry(name)) throw new Error('Unsafe ZIP entry: ' + name);
+                if (this.entries.has(name)) throw new Error('Duplicate ZIP entry: ' + name);
+                this.entries.set(name, {flags: bytes.readUInt16LE(offset + 8), method: bytes.readUInt16LE(offset + 10), crc: bytes.readUInt32LE(offset + 16),
+                    compressed: bytes.readUInt32LE(offset + 20), size: bytes.readUInt32LE(offset + 24), offset: bytes.readUInt32LE(offset + 42)});
+            }
+            offset = next;
+        }
+    }
+    read(name) {
+        const entry = this.entries.get(name);
+        if (!entry) return null;
+        if (entry.flags & 1 || ![0, 8].includes(entry.method)) throw new Error('Encrypted or unsupported ZIP entry: ' + name);
+        if (entry.size > MAX_ENTRY) throw new Error('Gun-pack asset exceeds the 64 MB limit: ' + name);
+        const bytes = this.cache.read(this.filename, this.signature), at = entry.offset;
+        if (at + 30 > bytes.length || bytes.readUInt32LE(at) !== 0x04034B50) throw new Error('Invalid ZIP local header.');
+        const start = at + 30 + bytes.readUInt16LE(at + 26) + bytes.readUInt16LE(at + 28);
+        if (start + entry.compressed > bytes.length) throw new Error('Invalid ZIP asset bounds.');
+        const compressed = bytes.subarray(start, start + entry.compressed);
+        const result = entry.method === 8 ? this.inflate(compressed, {maxOutputLength: MAX_ENTRY}) : compressed;
+        if (result.length !== entry.size || crc32(result) !== entry.crc) throw new Error('ZIP checksum mismatch: ' + name);
+        return result;
+    }
+}
+module.exports = {ArchiveCache, ZipPack, safeEntry, crc32, MAX_ENTRY};
+
+},
+"src/integration/icon-render.js": function(module, exports, require) {
+'use strict';
+
+function touchesCaptureEdge(data,width,height,margin=2) {
+    for(let y=0;y<height;y++) for(let x=0;x<width;x++) {
+        if(x>=margin && x<width-margin && y>=margin && y<height-margin) {x=width-margin-1;continue;}
+        if(data[(y*width+x)*4+3]>0) return true;
+    }
+    return false;
+}
+
+// A separate offscreen Preview supplies Blockbench's renderer configuration.
+// The working preview, its camera, and the model remain untouched.
+function renderSkin(project,side='west',environment=globalThis) {
+    const {THREE,Preview,Canvas,document}=environment;
+    if(!THREE || !Preview || !Canvas?.withoutGizmos || !project?.model_3d) throw new Error('Open the skin model before generating images.');
+    const scene=Canvas.scene,root=project.model_3d;
+    if(!scene || !['west','east'].includes(side)) throw new Error('The model renderer is unavailable.');
+    const visible=[],culling=[];
+    let preview,error,result;
+    const background=scene.background;
+    try {
+        preview=new Preview({id:'mcpskins_icon_capture',offscreen:true,antialias:true});
+        preview.renderer.setPixelRatio(1);preview.resize(2048,2048);
+        Canvas.withoutGizmos(()=>{
+            // Reference images and other editor overlays must not enter the PNG.
+            try {
+                const modelNodes=new Set();root.traverse(node=>modelNodes.add(node));
+                scene.traverse(node=>{if((node.isMesh || node.isLine || node.isPoints || node.isSprite) && !modelNodes.has(node)) {visible.push([node,node.visible]);node.visible=false;}});
+                // Paint/deformation edits can leave cached culling spheres behind.
+                for(const node of modelNodes) if(node.isMesh) {culling.push([node,node.frustumCulled]);node.frustumCulled=false;}
+                root.updateWorldMatrix(true,true);
+                const bounds=new THREE.Box3();
+                const visit=node=>{
+                    if(!node.visible) return;
+                    if(node.isMesh && node.geometry) {
+                        node.geometry.computeBoundingBox();
+                        if(node.geometry.boundingBox) bounds.union(node.geometry.boundingBox.clone().applyMatrix4(node.matrixWorld));
+                    }
+                    for(const child of node.children) visit(child);
+                };visit(root);
+                if(bounds.isEmpty()) throw new Error('The model has no visible geometry to render.');
+                const center=bounds.getCenter(new THREE.Vector3()),size=bounds.getSize(new THREE.Vector3());
+                let extent=Math.max(size.y,size.z,0.01)*1.08,distance=Math.max(size.x,size.y,size.z,1)*3;
+                const camera=new THREE.OrthographicCamera(-extent/2,extent/2,extent/2,-extent/2,.01,distance*3);
+                scene.background=null;
+                preview.renderer.setClearColor(0,0);
+                result=document.createElement('canvas');result.width=2048;result.height=2048;
+                const ctx=result.getContext('2d');
+                // Verify the pixels before cropping: a clipped source otherwise looks
+                // correctly padded after the HUD/icon fitting step.
+                for(let attempt=0;attempt<7;attempt++) {
+                    camera.left=camera.bottom=-extent/2;camera.right=camera.top=extent/2;camera.far=distance*3;
+                    camera.position.copy(center);camera.position.x+=(side==='west'?-1:1)*distance;camera.lookAt(center);
+                    camera.updateProjectionMatrix();camera.updateMatrixWorld();
+                    preview.renderer.render(scene,camera);
+                    ctx.clearRect(0,0,2048,2048);ctx.drawImage(preview.canvas,0,0);
+                    if(!touchesCaptureEdge(ctx.getImageData(0,0,2048,2048).data,2048,2048)) break;
+                    if(attempt===6) throw new Error('The model still reaches the capture edge. Check the model pose and try Refresh Render.');
+                    extent*=1.5;distance*=1.5;
+                }
+            } catch(e) {error=e;}
+            finally {scene.background=background;for(const [node,value] of visible) node.visible=value;for(const [node,value] of culling) node.frustumCulled=value;}
+        });
+        if(error) throw error;
+        if(!result) throw new Error('Blockbench could not capture the model.');
+        return result;
+    } finally {if(preview) preview.delete();}
+}
+module.exports={renderSkin,touchesCaptureEdge};
+
+},
+"src/ui/icon-generator.js": function(module, exports, require) {
+'use strict';
+function iconGeneratorComponent(state,actions) {
+    return {data(){return {g:state};},methods:{edit(key,event){actions.edit(key,event.target.type==='checkbox'?event.target.checked:event.target.value);},refresh(){actions.refresh();},save(){actions.save();}},
+        template:`<section class="mcpskins-image-generator">
+            <p>Render the skin's current pose and texture frame. Painting in the open model is included.</p>
+            <div class="mcpskins-generator-controls">
+                <label>View<select :value="g.side" @change="edit('side',$event)" :disabled="g.busy"><option value="west">West</option><option value="east">East</option></select></label>
+                <label>Icon size<select :value="g.iconSize" @change="edit('iconSize',$event)"><option v-for="n in [128,256,512,1024]" :value="n">{{n}} × {{n}}</option></select></label>
+                <label>HUD size<select :value="g.hudHeight" @change="edit('hudHeight',$event)"><option v-for="n in [64,128,256]" :value="n">{{n*3}} × {{n}}</option></select></label>
+                <label>Icon rotation (degrees)<input type="number" min="-180" max="180" step="1" :value="g.angle" @input="edit('angle',$event)"></label>
+                <label>Padding (%)<input type="number" min="0" max="25" step="1" :value="g.padding" @input="edit('padding',$event)"></label>
+                <label v-if="g.glow">Glow strength (%)<input type="number" min="0" max="100" :value="g.strength" @input="edit('strength',$event)"></label>
+            </div>
+            <div class="mcpskins-generator-toggles"><label><input type="checkbox" :checked="g.flip" @change="edit('flip',$event)">Flip horizontally</label><label><input type="checkbox" :checked="g.glow" @change="edit('glow',$event)">Rarity glow <span class="mcpskins-generator-swatch" :style="{background:g.color}"></span></label></div>
+            <div class="mcpskins-generator-previews"><figure><figcaption>Icon · 1:1</figcaption><img v-if="g.icon" class="checkerboard" :src="g.icon" alt="Icon preview"><label><input type="checkbox" :checked="g.saveIcon" @change="edit('saveIcon',$event)">Save {{g.id}}_icon.png</label></figure><figure><figcaption>HUD · 3:1</figcaption><img v-if="g.hud" class="checkerboard" :src="g.hud" alt="HUD preview"><label><input type="checkbox" :checked="g.saveHud" @change="edit('saveHud',$event)">Save {{g.id}}_hud.png</label></figure></div>
+            <p v-if="g.error" class="mcpskins-health-error" role="alert">{{g.error}}</p><p v-if="g.status" role="status">{{g.status}}</p>
+            <div class="mcpskins-asset-actions"><button type="button" :disabled="g.busy" @click="refresh">Refresh Render</button><button type="button" :disabled="g.busy || !!g.error || (!g.saveIcon && !g.saveHud)" @click="save">Save Images</button></div>
+        </section>`};
+}
+module.exports={iconGeneratorComponent};
 
 },
 "src/ui/animation.js": function(module, exports, require) {
@@ -2654,299 +3437,6 @@ function packDirectorySelection(path, directory) {
 module.exports = {PackPaths, packDirectorySelection};
 
 },
-"src/gunpacks/catalog.js": function(module, exports, require) {
-'use strict';
-const {parseJSONC} = require("src/gunpacks/jsonc.js");
-const {ArchiveCache, ZipPack, safeEntry, MAX_ENTRY} = require("src/gunpacks/archive.js");
-const {isDirectory} = require("src/storage/files.js");
-const {GUN_NAMES} = require("src/domain/constants.js");
-
-function resourcePath(reference, category, extension) {
-    if (typeof reference !== 'string' || !/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(reference)) throw new Error('Invalid gun-pack resource reference: ' + reference);
-    const [namespace, value] = reference.split(':');
-    if (!safeEntry(namespace) || !safeEntry(value)) throw new Error('Unsafe resource reference: ' + reference);
-    const path = value.endsWith(extension) ? value : value + extension;
-    return 'assets/' + namespace + '/' + category + '/' + path;
-}
-function modelOutput(paths, reference, id) {
-    const resource = resourcePath(reference, 'geo_models', '.json');
-    if (!/^[a-z0-9_]+$/.test(id)) throw new Error('Invalid skin ID for model output.');
-    return paths.inside(paths.folder, ...resource.slice(0, -5).split('/')) + '__skin_' + id + '.json';
-}
-const modelKey = (weapon, kind = 'gun') => kind + ':' + weapon.trim().toLowerCase();
-
-class SourceConflict extends Error {
-    constructor(resource, candidates) {
-        super('More than one gun pack provides ' + resource + '. Choose its source.');
-        this.resource = resource;
-        this.candidates = candidates.map(candidate => ({id: candidate.source.id, name: candidate.source.name}));
-    }
-}
-class GunPackCatalog {
-    constructor(fs, path, directory, inflate, choices = {}, addonSources = []) {
-        this.fs = fs; this.path = path; this.directory = path.resolve(directory); this.inflate = inflate;
-        this.choices = {...choices}; this.providers = new Map(); this.items = []; this.warnings = []; this.sources = [];
-        this.archives = new ArchiveCache(fs);
-        this.addonSources = addonSources; this.addonArchives = [];
-    }
-    dispose() { this.archives.clear(); this.addonArchives.forEach(cache => cache.clear()); this.addonArchives = []; this.providers.clear(); this.items = []; this.sources = []; }
-    scan() {
-        const hasDirectory = isDirectory(this.fs, this.directory);
-        if (!hasDirectory && !this.addonSources.length) throw new Error('TaCZ gun-pack directory does not exist: ' + this.directory);
-        const entries = hasDirectory ? this.fs.readdirSync(this.directory).sort() : [];
-        const roots = entries.includes('assets') || entries.includes('data') ? [''] : entries.filter(name => !name.startsWith('.'));
-        for (const name of roots) {
-            const filename = this.path.join(this.directory, name);
-            try {
-                if (isDirectory(this.fs, filename)) this.addFolder(filename);
-                else if (/\.zip$/i.test(name)) this.addZip(filename);
-            } catch (error) { this.warnings.push(name + ': ' + error.message); }
-        }
-        for (const source of this.addonSources) {
-            try { this.addZip(source.filename, source.fs, source.addon); }
-            catch (error) { this.warnings.push(this.path.basename(source.filename) + ': ' + error.message); }
-        }
-        for (const [resource, candidates] of this.providers) {
-            const match = /^data\/([^/]+)\/index\/(guns|attachments|melee|throwables?|consumables?)\/(.+)\.json$/.exec(resource);
-            if (!match) continue;
-            const id = match[1] + ':' + match[3], kind = {guns: 'gun', attachments: 'attachment', melee: 'melee', throwable: 'throwable', throwables: 'throwable', consumable: 'consumable', consumables: 'consumable'}[match[2]];
-            try {
-                const candidate = candidates[0], data = parseJSONC(this.read(candidate).toString('utf8'));
-                const language = this.providers.get('assets/' + match[1] + '/lang/en_us.json');
-                let name = typeof data.name === 'string' ? data.name : '';
-                if (language) {
-                    try {
-                        const entry = language.find(entry => entry.source === candidate.source) || language[0];
-                        name = parseJSONC(this.read(entry).toString('utf8'))[name] || name;
-                    } catch { /* A missing translation does not block discovery. */ }
-                }
-                if (kind === 'gun' && id.startsWith('tacz:') && Object.hasOwn(GUN_NAMES, id.slice(5))) name = GUN_NAMES[id.slice(5)];
-                if (typeof name !== 'string' || !name || name.includes('.')) name = match[3].split('/').pop().replace(/_/g, ' ');
-                if (!this.items.some(item => item.id === id && item.kind === kind)) this.items.push({id, kind, name, resource});
-            } catch (error) { this.warnings.push(resource + ': ' + error.message); }
-        }
-        this.items.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-        this.archives.clear(); this.addonArchives.forEach(cache => cache.clear());
-        return this;
-    }
-    register(source, resource, entry) {
-        if (!/^(assets|data)\//.test(resource) || !safeEntry(resource)) return;
-        if (!this.providers.has(resource)) this.providers.set(resource, []);
-        this.providers.get(resource).push({source, entry});
-    }
-    addFolder(filename) {
-        const source = {id: filename, name: this.path.basename(filename), type: 'folder'};
-        const files = []; let count = 0;
-        const walk = (directory, relative, depth) => {
-            if (depth > 32) throw new Error('Gun-pack folder is nested too deeply.');
-            for (const name of this.fs.readdirSync(directory).sort()) {
-                if (name.startsWith('.')) continue;
-                if (++count > 100000) throw new Error('Gun pack contains too many files.');
-                const full = this.path.join(directory, name), resource = relative ? relative + '/' + name : name;
-                if (!safeEntry(resource)) continue;
-                if (isDirectory(this.fs, full)) walk(full, resource, depth + 1);
-                else files.push(resource);
-            }
-        };
-        for (const category of ['data', 'assets']) if (isDirectory(this.fs, this.path.join(filename, category))) walk(this.path.join(filename, category), category, 0);
-        if (!files.length) return;
-        this.sources.push(source);
-        for (const resource of files) this.register(source, resource, this.path.join(filename, ...resource.split('/')));
-    }
-    addZip(filename, fs = this.fs, addon = '') {
-        const cache = fs === this.fs ? this.archives : new ArchiveCache(fs);
-        if (cache !== this.archives) this.addonArchives.push(cache);
-        const zip = new ZipPack(cache, filename, this.inflate);
-        const source = {id: filename, name: this.path.basename(filename), type: 'zip', zip, addon};
-        const seen = new Set(), entries = [];
-        for (const entry of zip.entries.keys()) {
-            const match = /^(?:[^/]+\/)?((?:assets|data)\/.+)$/.exec(entry);
-            if (!match) continue;
-            if (seen.has(match[1])) throw new Error('Archive contains duplicate resource roots.');
-            seen.add(match[1]); entries.push([match[1], entry]);
-        }
-        if (!entries.length) return;
-        this.sources.push(source);
-        for (const [resource, entry] of entries) this.register(source, resource, entry);
-    }
-    read(candidate) {
-        if (candidate.source.type === 'zip') return candidate.source.zip.read(candidate.entry);
-        if (this.fs.statSync(candidate.entry).size > MAX_ENTRY) throw new Error('Gun-pack asset exceeds the 64 MB limit.');
-        return this.fs.readFileSync(candidate.entry);
-    }
-    select(resource, preferred = null, optional = false) {
-        const candidates = this.providers.get(resource) || [];
-        if (!candidates.length) {
-            if (optional) return null;
-            throw new Error('Gun-pack resource not found: ' + resource);
-        }
-        const selected = candidates.find(candidate => candidate.source.id === this.choices[resource])
-            || candidates.find(candidate => candidate.source.id === preferred);
-        if (selected) return selected;
-        if (candidates.length === 1) return candidates[0];
-        const first = this.read(candidates[0]);
-        if (candidates.slice(1).every(candidate => {
-            const bytes = this.read(candidate);
-            return bytes.length === first.length && bytes.every((byte, i) => byte === first[i]);
-        })) return candidates[0];
-        throw new SourceConflict(resource, candidates);
-    }
-    resolve(weapon, kind = 'gun') {
-        const displayFolder = {gun: 'guns', attachment: 'attachments', melee: 'melee', throwable: 'throwable', consumable: 'consumable'};
-        if (!Object.hasOwn(displayFolder, kind)) return null;
-        const editorOnly = !['gun', 'attachment'].includes(kind);
-        const item = this.items.find(item => item.id === weapon.trim().toLowerCase() && item.kind === kind);
-        if (!item) return null;
-        const index = this.select(item.resource), data = parseJSONC(this.read(index).toString('utf8'));
-        const displayReference = editorOnly && data.display === undefined ? item.id : data.display;
-        const displayResource = resourcePath(displayReference, 'display/' + displayFolder[kind], '.json');
-        const displayEntry = this.select(displayResource, index.source.id);
-        let display;
-        try { display = parseJSONC(this.read(displayEntry).toString('utf8')); }
-        catch (error) { throw new Error('Cannot read ' + displayResource + ' from ' + displayEntry.source.name + ': ' + error.message); }
-        const get = (reference, category, extension, optional = false) => reference ? this.select(resourcePath(reference, category, extension), displayEntry.source.id, optional) : null;
-        const model = get(display.model, 'geo_models', '.json'), texture = get(display.texture, 'textures', '.png');
-        if (!model || !texture) throw new Error((kind === 'attachment' ? 'This attachment has no standalone model and UV texture to open. ' : 'Item display must define a model and texture. ') + displayResource);
-        const texturePath = resourcePath(display.texture, 'textures', '.png');
-        const read = entry => entry ? this.read(entry) : null;
-        return {modelRef: display.model, lodModelRef:kind==='gun' && display.lod ? display.lod.model || null : null, editorOnly, source: index.source.name, model: () => read(model), texture: () => read(texture),
-            normal: () => read(this.select(texturePath.slice(0, -4) + '_n.png', texture.source.id, true)),
-            specular: () => read(this.select(texturePath.slice(0, -4) + '_s.png', texture.source.id, true)),
-            icon: () => read(get(editorOnly ? display.slot_texture || display.slot : display.slot, 'textures', '.png', true)),
-            hud: () => kind === 'gun' ? read(get(display.hud, 'textures', '.png', true)) : null,
-            hud_empty: () => kind === 'gun' ? read(get(display.hud_empty, 'textures', '.png', true)) : null,
-            lod: () => read(get(display.lod && display.lod.texture, 'textures', '.png', true)),
-            animation: suffix => read(this.select(texturePath + suffix, texture.source.id, true))};
-    }
-}
-module.exports = {GunPackCatalog, SourceConflict, resourcePath, modelOutput, modelKey};
-
-},
-"src/gunpacks/jsonc.js": function(module, exports, require) {
-'use strict';
-
-// Read gun-pack JSON comments and trailing commas without evaluating code.
-function parseJSONC(text) {
-    text = text.replace(/^\uFEFF/, '');
-    let clean = '', quoted = false, escaped = false;
-    for (let i = 0; i < text.length; i++) {
-        const c = text[i], next = text[i + 1];
-        if (quoted) {
-            clean += c;
-            if (escaped) escaped = false;
-            else if (c === '\\') escaped = true;
-            else if (c === '"') quoted = false;
-        } else if (c === '"') { quoted = true; clean += c; }
-        else if (c === '/' && next === '/') { while (i < text.length && text[i] !== '\n') i++; clean += '\n'; }
-        else if (c === '/' && next === '*') {
-            i += 2;
-            while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) { clean += text[i] === '\n' ? '\n' : ' '; i++; }
-            if (i >= text.length) throw new Error('Unclosed JSON comment.');
-            i++; clean += ' ';
-        } else clean += c;
-    }
-    let output = ''; quoted = false; escaped = false;
-    for (let i = 0; i < clean.length; i++) {
-        const c = clean[i];
-        if (!quoted && c === ',') {
-            let next = i + 1;
-            while (next < clean.length && /\s/.test(clean[next])) next++;
-            if (clean[next] === '}' || clean[next] === ']') continue;
-        }
-        output += c;
-        if (quoted && escaped) escaped = false;
-        else if (quoted && c === '\\') escaped = true;
-        else if (c === '"') quoted = !quoted;
-    }
-    return JSON.parse(output, (_key, value) => {
-        if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) throw new Error('JSON contains an unsafe number.');
-        return value;
-    });
-}
-
-module.exports = {parseJSONC};
-
-},
-"src/gunpacks/archive.js": function(module, exports, require) {
-'use strict';
-
-const MAX_ARCHIVE = 256 * 1024 * 1024;
-const MAX_ENTRY = 64 * 1024 * 1024;
-const crcTable = Array.from({length: 256}, (_, n) => {
-    for (let k = 0; k < 8; k++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1;
-    return n >>> 0;
-});
-function crc32(bytes) {
-    let crc = 0xFFFFFFFF;
-    for (const byte of bytes) crc = crcTable[(crc ^ byte) & 255] ^ (crc >>> 8);
-    return (crc ^ 0xFFFFFFFF) >>> 0;
-}
-function safeEntry(name) {
-    return typeof name === 'string' && name.length > 0 && !/[\\\0:]/.test(name)
-        && !name.startsWith('/') && name.split('/').every(part => part && part !== '.' && part !== '..');
-}
-
-// Scoped Blockbench fs exposes whole-file reads, not file descriptors. Retain
-// only the most recently used archive rather than every pack's compressed data.
-class ArchiveCache {
-    constructor(fs) { this.fs = fs; this.clear(); }
-    clear() { this.filename = ''; this.bytes = null; this.signature = ''; }
-    read(filename, signature) {
-        const stat = this.fs.statSync(filename), current = stat.size + ':' + stat.mtimeMs;
-        if (signature && current !== signature) throw new Error('Gun pack changed; Rescan Gun Packs before opening assets.');
-        if (stat.size > MAX_ARCHIVE) throw new Error('Gun-pack archive exceeds the 256 MB limit. Unpack it to use it.');
-        if (this.filename !== filename || this.signature !== current) {
-            this.bytes = this.fs.readFileSync(filename); this.filename = filename; this.signature = current;
-        }
-        return this.bytes;
-    }
-}
-class ZipPack {
-    constructor(cache, filename, inflate) {
-        this.cache = cache; this.filename = filename; this.inflate = inflate; this.entries = new Map();
-        const bytes = cache.read(filename); this.signature = cache.signature;
-        let end = -1;
-        for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
-            if (bytes.readUInt32LE(i) === 0x06054B50 && i + 22 + bytes.readUInt16LE(i + 20) === bytes.length) { end = i; break; }
-        }
-        if (end < 0) throw new Error('Invalid ZIP directory.');
-        const count = bytes.readUInt16LE(end + 10), size = bytes.readUInt32LE(end + 12), start = bytes.readUInt32LE(end + 16);
-        if (count === 65535 || start === 0xFFFFFFFF || size === 0xFFFFFFFF || bytes.readUInt16LE(end + 4) || bytes.readUInt16LE(end + 6)) throw new Error('ZIP64 and multipart ZIPs are unsupported. Unpack this gun pack.');
-        if (start + size > end) throw new Error('Invalid ZIP directory bounds.');
-        let offset = start;
-        for (let i = 0; i < count; i++) {
-            if (offset + 46 > start + size || bytes.readUInt32LE(offset) !== 0x02014B50) throw new Error('Invalid ZIP directory entry.');
-            const length = bytes.readUInt16LE(offset + 28), extra = bytes.readUInt16LE(offset + 30), comment = bytes.readUInt16LE(offset + 32);
-            const next = offset + 46 + length + extra + comment;
-            if (next > start + size) throw new Error('Invalid ZIP entry bounds.');
-            const name = bytes.subarray(offset + 46, offset + 46 + length).toString('utf8');
-            if (!name.endsWith('/')) {
-                if (!safeEntry(name)) throw new Error('Unsafe ZIP entry: ' + name);
-                if (this.entries.has(name)) throw new Error('Duplicate ZIP entry: ' + name);
-                this.entries.set(name, {flags: bytes.readUInt16LE(offset + 8), method: bytes.readUInt16LE(offset + 10), crc: bytes.readUInt32LE(offset + 16),
-                    compressed: bytes.readUInt32LE(offset + 20), size: bytes.readUInt32LE(offset + 24), offset: bytes.readUInt32LE(offset + 42)});
-            }
-            offset = next;
-        }
-    }
-    read(name) {
-        const entry = this.entries.get(name);
-        if (!entry) return null;
-        if (entry.flags & 1 || ![0, 8].includes(entry.method)) throw new Error('Encrypted or unsupported ZIP entry: ' + name);
-        if (entry.size > MAX_ENTRY) throw new Error('Gun-pack asset exceeds the 64 MB limit: ' + name);
-        const bytes = this.cache.read(this.filename, this.signature), at = entry.offset;
-        if (at + 30 > bytes.length || bytes.readUInt32LE(at) !== 0x04034B50) throw new Error('Invalid ZIP local header.');
-        const start = at + 30 + bytes.readUInt16LE(at + 26) + bytes.readUInt16LE(at + 28);
-        if (start + entry.compressed > bytes.length) throw new Error('Invalid ZIP asset bounds.');
-        const compressed = bytes.subarray(start, start + entry.compressed);
-        const result = entry.method === 8 ? this.inflate(compressed, {maxOutputLength: MAX_ENTRY}) : compressed;
-        if (result.length !== entry.size || crc32(result) !== entry.crc) throw new Error('ZIP checksum mismatch: ' + name);
-        return result;
-    }
-}
-module.exports = {ArchiveCache, ZipPack, safeEntry, crc32, MAX_ENTRY};
-
-},
 "src/assets/pack-export.js": function(module, exports, require) {
 'use strict';
 const {isObject,clone,baseWeapon,itemKind,validateRegistry,validWeapon} = require("src/domain/skin.js");
@@ -3263,187 +3753,6 @@ function writeLOD(fs,paths,files) {
     }finally{for(const record of staged)if(record.bytes!==null && fs.existsSync(record.filename+'.lod.tmp'))fs.unlinkSync(record.filename+'.lod.tmp');}
 }
 module.exports={lodReference,pngDimensions,geometry,lodStatus,planLOD,writeLOD};
-
-},
-"src/assets/preparation.js": function(module, exports, require) {
-'use strict';
-const {basename, slugify, isObject} = require("src/domain/skin.js");
-const {readJSON, isFile, isDirectory} = require("src/storage/files.js");
-const {parseJSONC} = require("src/gunpacks/jsonc.js");
-const {modelOutput,modelKey} = require("src/gunpacks/catalog.js");
-const {animationCopies} = require("src/assets/animation.js");
-
-function assetSelection(paths, draft) {
-    const folder = paths.textures(draft.weapon);
-    const gun = basename(draft.weapon.trim().toLowerCase());
-    const id = draft.id.trim().toLowerCase() || (draft.label.trim() ? `${gun}_${slugify(draft.label.trim())}` : '');
-    if (!/^[a-z0-9_]+$/.test(id)) throw new Error('Select a skin or enter a valid skin name/ID first.');
-    return {folder, gun, id};
-}
-
-function modelForWeapon(fs, path, folder, gun) {
-    for (const name of [`${gun}_geo.json`, `${gun}.geo.json`]) {
-        const filename = path.join(folder, name);
-        if (isFile(fs, filename)) return filename;
-    }
-    for (const name of fs.readdirSync(folder).filter(n => n.endsWith('.json')).sort()) {
-        if (name.startsWith('.') || name.slice(0, -5).endsWith('_skins')) continue;
-        const filename = path.join(folder, name);
-        try {
-            const data = readJSON(fs, filename);
-            if (isObject(data) && Object.hasOwn(data, 'minecraft:geometry')) return filename;
-        } catch { /* Continue past unrelated or malformed JSON. */ }
-    }
-    throw new Error(`No Bedrock geometry JSON found in ${folder}`);
-}
-
-function copyMissing(fs, source, output, created) {
-    if (fs.existsSync(output)) return;
-    try {
-        // COPYFILE_EXCL is 1; the scoped Blockbench filesystem does not expose constants.
-        fs.copyFileSync(source, output, 1);
-        created.push(output);
-    } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-    }
-}
-
-function modelForEditing(fs, paths, draft, source = null, custom = false) {
-    const {folder, id} = assetSelection(paths, draft);
-    const reference = paths.path.join(folder, id + '.geo.json');
-    if (source && source.editorOnly) {
-        if (custom) throw new Error('Custom geometry overrides are not supported for this item type.');
-        return reference;
-    }
-    const canonical = source ? modelOutput(paths, source.modelRef, id) : paths.modelForSkin(draft.weapon, id, draft.kind);
-    if (custom && !canonical) throw new Error('Scan the weapon source pack before enabling a custom model.');
-    return canonical && (custom || isFile(fs, canonical)) ? canonical : reference;
-}
-
-function prepareSkin(fs, paths, draft, source = null, options = {}) {
-    if (source) return prepareFromGunPack(fs, paths, draft, source, options);
-    const {folder, gun, id} = assetSelection(paths, draft);
-    const path = paths.path;
-    if (!isDirectory(fs, folder)) throw new Error(`Texture folder does not exist: ${folder}`);
-    const texture = path.join(folder, `${id}.png`);
-    let model = paths.modelForSkin(draft.weapon, id, draft.kind);
-    if (!isFile(fs, model)) model = null;
-    for (const name of [`${id}.json`, `${id}.geo.json`]) {
-        const candidate = path.join(folder, name);
-        if (!model && isFile(fs, candidate)) { model = candidate; break; }
-    }
-    let sourceModel;
-    if (!model) {
-        if (!id.startsWith(gun + '_') || id === gun + '_') throw new Error('The skin ID must start with the weapon basename and an underscore.');
-        sourceModel = modelForWeapon(fs, path, folder, gun);
-        model = path.join(folder, `${id}.geo.json`);
-        if (path.resolve(sourceModel) === path.resolve(model)) throw new Error('Could not distinguish base geometry from skin geometry.');
-    }
-    const sourceTexture = path.join(folder, `${gun}.png`);
-    if (!isFile(fs, texture) && !isFile(fs, sourceTexture)) throw new Error(`Missing skin texture ${id}.png and default texture ${gun}.png in ${folder}`);
-    const created = [];
-    const copies = sourceModel ? [[sourceModel, model], [sourceTexture, texture]] : [[sourceTexture, texture]];
-    for (const [source, output] of copies) copyMissing(fs, source, output, created);
-    // Give each skin independent maps; never import shared defaults for editing.
-    const maps = {};
-    for (const [kind, suffix] of [['normal', '_n'], ['specular', '_s']]) {
-        const output = path.join(folder, `${id}${suffix}.png`);
-        const source = path.join(folder, `${gun}${suffix}.png`);
-        const enabled = kind === 'normal' ? options.createNormal !== false : options.createSpecular !== false;
-        if (enabled && isFile(fs, source)) copyMissing(fs, source, output, created);
-        maps[kind] = isFile(fs, output) ? output : null;
-    }
-    if (options.customModel) {
-        const canonical = modelForEditing(fs, paths, draft, null, true);
-        fs.mkdirSync(path.dirname(canonical), {recursive:true});
-        copyMissing(fs, model, canonical, created);
-        model = canonical;
-    }
-    return {model, texture, ...maps, created};
-}
-
-function prepareFromGunPack(fs, paths, draft, source, options = {}) {
-    const {folder, gun, id} = assetSelection(paths, draft), path = paths.path;
-    const model = modelForEditing(fs, paths, draft, source, !!options.customModel);
-    const texture = path.join(folder, id + '.png');
-    const pending = [];
-    const add = (filename, read) => {
-        if (fs.existsSync(filename)) {
-            if (!isFile(fs, filename)) throw new Error('Asset destination is not a file: ' + filename);
-            return;
-        }
-        const bytes = read();
-        if (bytes !== null && bytes !== undefined) pending.push([filename, bytes]);
-    };
-    add(model, () => {
-        const legacy = [path.join(folder, id + '.json'), path.join(folder, id + '.geo.json')].find(file => isFile(fs, file));
-        const data = parseJSONC((legacy ? fs.readFileSync(legacy) : source.model()).toString('utf8'));
-        if (!isObject(data) || !Array.isArray(data['minecraft:geometry']) || !data['minecraft:geometry'].length) throw new Error('The source is not a Bedrock geometry model.');
-        return JSON.stringify(data, null, 2) + '\n';
-    });
-    add(texture, () => {
-        const legacy = path.join(folder, gun + '.png');
-        return isFile(fs, legacy) ? fs.readFileSync(legacy) : source.texture();
-    });
-    for (const [kind, suffix] of [['normal', '_n'], ['specular', '_s'], ['icon', '_icon'], ['hud', '_hud'], ['hud_empty', '_hud_empty'], ['lod', '_lod']]) {
-        if ((kind === 'normal' && options.createNormal === false) || (kind === 'specular' && options.createSpecular === false)) continue;
-        if (draft.kind !== 'gun' && kind.startsWith('hud')) continue;
-        add(path.join(folder, id + suffix + '.png'), () => {
-            const legacy = path.join(folder, gun + suffix + '.png');
-            return isFile(fs, legacy) ? fs.readFileSync(legacy) : source[kind] ? source[kind]() : null;
-        });
-    }
-    if (source.animation) add(texture + '.mcmeta', () => source.animation('.mcmeta'));
-    // Read and validate every source first, then create independent, exclusive copies.
-    const created = [];
-    try {
-        for (const [filename, bytes] of pending) {
-            fs.mkdirSync(path.dirname(filename), {recursive: true});
-            fs.writeFileSync(filename, bytes, {flag: 'wx'});
-            created.push(filename);
-        }
-    } catch (error) {
-        for (const filename of created.reverse()) fs.unlinkSync(filename);
-        throw error;
-    }
-    return {model, texture, normal: isFile(fs, path.join(folder, id + '_n.png')) ? path.join(folder, id + '_n.png') : null,
-        specular: isFile(fs, path.join(folder, id + '_s.png')) ? path.join(folder, id + '_s.png') : null, created};
-}
-
-function duplicateAssets(fs, paths, sourceDraft, targetDraft) {
-    const source = assetSelection(paths, sourceDraft), target = assetSelection(paths, targetDraft);
-    if (source.folder !== target.folder || source.id === target.id) throw new Error('Choose a different skin ID for the duplicate.');
-    const copies = [];
-    for (const extension of ['.json', '.geo.json', '.png', '_n.png', '_s.png', '_hud.png', '_icon.png', '_hud_empty.png', '_lod.png', '_lod_n.png','_lod_s.png', '.png.mcmeta', '_n.png.mcmeta', '_s.png.mcmeta', '_hud.png.mcmeta', '_hud_empty.png.mcmeta', '_icon.png.mcmeta', '_lod.png.mcmeta','_lod_n.png.mcmeta','_lod_s.png.mcmeta']) {
-        const from = paths.path.join(source.folder, source.id + extension), to = paths.path.join(target.folder, target.id + extension);
-        if (fs.existsSync(to)) throw new Error(`Duplicate asset already exists: ${to}`);
-        if (isFile(fs, from)) copies.push([from, to]);
-    }
-    const sourceModel = paths.modelForSkin(sourceDraft.weapon, source.id, sourceDraft.kind);
-    const targetModel = paths.modelForSkin(targetDraft.weapon, target.id, targetDraft.kind);
-    if (targetModel && fs.existsSync(targetModel)) throw new Error('Duplicate model already exists: ' + targetModel);
-    if (sourceModel && targetModel && isFile(fs, sourceModel)) copies.push([sourceModel, targetModel]);
-    if(sourceDraft.kind==='gun') {
-        const key=modelKey(sourceDraft.weapon,sourceDraft.kind),reference=Object.hasOwn(paths.lodReferences,key)?paths.lodReferences[key]:sourceDraft.weapon.startsWith('tacz:')?'tacz:gun/lod/'+source.gun:null;
-        if(typeof reference==='string') {
-            const from=modelOutput(paths,reference,source.id),to=modelOutput(paths,reference,target.id);
-            if(fs.existsSync(to))throw new Error('Duplicate LOD model already exists: '+to);
-            if(isFile(fs,from))copies.push([from,to]);
-        }
-    }
-    const frames = animationCopies(fs, paths, source, target);
-    const created = [];
-    try {
-        for (const [from, to] of copies) { fs.mkdirSync(paths.path.dirname(to), {recursive: true}); fs.copyFileSync(from, to, 1); created.push(to); }
-        for (const [file, bytes] of frames) { fs.mkdirSync(paths.path.dirname(file), {recursive: true}); fs.writeFileSync(file, bytes, {flag: 'wx'}); created.push(file); }
-    } catch (error) {
-        for (const file of created) fs.unlinkSync(file);
-        throw error;
-    }
-    return created;
-}
-
-module.exports = {assetSelection, modelForWeapon, modelForEditing, prepareSkin, duplicateAssets};
 
 },
 "src/storage/registry.js": function(module, exports, require) {
@@ -4923,6 +5232,14 @@ function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {
     };
     const dialog = new Dialog('mcpskins_pack', {
         title: 'MCPSkins Pack', width: 780,
+        buttons: createPack ? ['New Pack', 'Confirm', 'Cancel'] : ['Confirm', 'Cancel'],
+        confirmIndex: createPack ? 1 : 0, cancelIndex: createPack ? 2 : 1,
+        onBuild(object) {
+            if (createPack) object.querySelector('.button_bar > button')?.classList.add('mcpskins-new-pack');
+        },
+        onButton(index) {
+            if (createPack && index === 0) { createPack(submit); return false; }
+        },
         part_order: ['form', 'component', 'lines'],
         component: recentPacksComponent(recents, entry => {
             currentDirectory = entry.directory;
@@ -4930,7 +5247,7 @@ function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {
             connection = null;
             dialog.setFormValues({pack_directory: entry.directory, pack_namespace: entry.namespace, pack_author: currentAuthor});
             return submit({pack_directory: entry.directory, pack_namespace: entry.namespace}, null);
-        }, createPack ? () => createPack(submit) : null),
+        }),
         form: {
             pack_directory: {label: 'Pack Directory', type: 'folder', value: initial.directory},
             pack_namespace: {label: 'Pack Namespace', type: 'text', value: initial.namespace},
@@ -4968,12 +5285,11 @@ function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {
     return dialog;
 }
 
-function recentPacksComponent(entries, select, createPack = null) {
+function recentPacksComponent(entries, select) {
     return {
-        data() { return {entries, canCreate: !!createPack}; },
-        methods: {select(entry) { return select(entry); }, createPack() { if (createPack) return createPack(); }},
+        data() { return {entries}; },
+        methods: {select(entry) { return select(entry); }},
         template: `<section class="mcpskins-recent-packs">
-            <button v-if="canCreate" class="mcpskins-new-pack" type="button" @click="createPack">New Pack</button>
             <h3>Recent Packs</h3>
             <div v-if="entries.length" class="mcpskins-recent-scroll"><table>
                 <thead><tr><th>Name</th><th>Author</th><th>Path</th></tr></thead>
@@ -5134,9 +5450,14 @@ module.exports = {Desktop};
 "src/integration/blockbench.js": function(module, exports, require) {
 'use strict';
 const {isFile} = require("src/storage/files.js");
+const {hideDefaultParts} = require("src/integration/model-visibility.js");
 
 class BlockbenchBridge {
-    constructor(path) { this.path = path; this.listeners = []; this.pending = null; }
+    constructor(path) { this.path = path; this.listeners = []; this.pending = null; this.visibilityPrepared=new WeakSet(); }
+    prepareVisibility(project) {
+        if(this.visibilityPrepared.has(project))return;
+        hideDefaultParts(project);this.visibilityPrepared.add(project);
+    }
     same(a, b) { return Boolean(a && b) && this.path.resolve(a) === this.path.resolve(b); }
     bindTexture(project, files) {
         const {model, texture, normal, specular} = files;
@@ -5178,11 +5499,12 @@ class BlockbenchBridge {
             if (this.pending && this.same(this.pending.model, model)) return;
             this.cancelPending();
             if (hasTexture) this.bindTexture(existing, files);
+            this.prepareVisibility(existing);
             return;
         }
         this.cancelPending();
         const content = fs.readFileSync(model, 'utf8').replace(/^\uFEFF/, '');
-        if (hasTexture) {
+        {
             const request = {model, tasks: new Set()};
             this.pending = request;
             const bind = () => {
@@ -5190,8 +5512,8 @@ class BlockbenchBridge {
                 const project = Project;
                 if (!project || !(this.same(project.export_path, model) || this.same(project.save_path, model))) return;
                 this.cancelPending();
-                try { this.bindTexture(project, files); }
-                catch (error) { Blockbench.showMessageBox({title: 'Could not import skin texture', message: error.message || String(error), buttons: ['OK']}); }
+                try { if(hasTexture)this.bindTexture(project, files);this.prepareVisibility(project); }
+                catch (error) { Blockbench.showMessageBox({title: 'Could not prepare skin model', message: error.message || String(error), buttons: ['OK']}); }
             };
             // Wait for parsing, including a multi-geometry selection dialog. Deferring one
             // tick also allows Blockbench to finish restoring remembered model textures.
@@ -5222,6 +5544,34 @@ class BlockbenchBridge {
 }
 
 module.exports = {BlockbenchBridge};
+
+},
+"src/integration/model-visibility.js": function(module, exports, require) {
+'use strict';
+
+function defaultHiddenGroup(name) {
+    const key=String(name || '').toLowerCase().replace(/[^a-z0-9]/g,'');
+    return /^(?:(?:left|right)(?:arm|hand)|(?:arm|hand)(?:left|right|l|r))(?:pos)?$/.test(key)
+        || /^(?:mag(?:azine)?extended|extendedmag(?:azine)?|extdmag)\d*$/.test(key);
+}
+
+function hideDefaultParts(project,environment=globalThis) {
+    const groups=project.groups || (environment.Project===project?environment.Group?.all:[]) || [];
+    const hidden=new Set();
+    const visit=node=>{if(hidden.has(node))return;hidden.add(node);for(const child of node.children || [])visit(child);};
+    for(const group of groups) if(defaultHiddenGroup(group.name)) visit(group);
+    const changed=[...hidden].filter(node=>node.visibility!==false);
+    if(!changed.length) return;
+    const groupSet=new Set(groups),changedGroups=changed.filter(node=>groupSet.has(node)),elements=changed.filter(node=>!groupSet.has(node));
+    const undo=environment.Undo;
+    if(undo?.initEdit)undo.initEdit({groups:changedGroups,elements});
+    for(const node of changed) node.visibility=false;
+    if(environment.Canvas?.updateView) environment.Canvas.updateView({groups:changedGroups,group_aspects:{visibility:true},elements,element_aspects:{visibility:true}});
+    else for(const node of elements) if(node.mesh)node.mesh.visible=false;
+    if(undo?.finishEdit)undo.finishEdit('Hide arms and extended magazines');
+}
+
+module.exports={defaultHiddenGroup,hideDefaultParts};
 
 },
 "src/ui/panel.js": function(module, exports, require) {
@@ -5484,6 +5834,7 @@ function panelComponent(controller) {
                                         <div v-for="file in s.lodFiles" :key="file.kind" class="mcpskins-lod-file"><span class="mcpskins-lod-status" :class="'mcpskins-lod-'+file.status" :title="file.message" :aria-label="file.status+': '+file.message">{{file.status==='valid'?'✓':file.status==='invalid'?'!':'×'}}</span><span>{{file.label}}<small class="mcpskins-muted" :title="file.path">{{file.filename}}</small></span></div>
                                         <button type="button" :disabled="!s.selectedKey || s.dirty || s.duplicatePending" @click="command('generateLOD')" title="Copy the saved full model and painted textures, including normal and specular maps, for LOD use">Generate LODs</button>
                                     </section>
+                                    <div class="mcpskins-asset-actions"><button type="button" :disabled="s.duplicatePending || !s.selectedKey || s.iconGenerating" @click="command('openIconGenerator')" title="Render transparent icon and HUD images for this skin">{{s.iconGenerating ? 'Preparing Images…' : 'Generate Icons / HUD'}}</button></div>
                                     <figure v-for="card in s.previews" :key="card.kind"><figcaption>{{card.label}}</figcaption><div :class="['mcpskins-preview',card.kind]"><img v-if="card.source" :src="card.source" :alt="card.filename" @load="imageLoaded(card,$event)" @error="imageFailed(card)"><span v-else>{{card.message}}<small v-if="card.ratio" class="mcpskins-aspect">Recommended aspect ratio {{card.ratio}}</small></span></div><p class="mcpskins-muted">{{card.filename}}<br>{{card.dimensions}}</p></figure>
 
                                 </details>
@@ -5923,6 +6274,20 @@ module.exports = {StartScreenView};
 "src/ui/styles.js": function(module, exports, require) {
 'use strict';
 module.exports = `
+.mcpskins-image-generator {max-height:72vh;overflow:auto;font-size:13px}
+.mcpskins-generator-controls {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 16px}
+.mcpskins-generator-controls label {display:flex;flex-direction:column;gap:6px;min-width:0}
+.mcpskins-image-generator input[type=number],.mcpskins-image-generator select {background:var(--color-back);border:1px solid var(--color-border);border-radius:3px;min-height:32px;width:100%;padding:5px 8px;box-sizing:border-box}
+.mcpskins-generator-toggles {display:flex;gap:20px;flex-wrap:wrap;margin:16px 0}
+.mcpskins-generator-toggles label,.mcpskins-generator-previews label {display:flex;align-items:center;gap:8px}
+.mcpskins-image-generator input[type=checkbox] {width:18px;height:18px;min-width:18px;padding:0;margin:0;vertical-align:middle}
+.mcpskins-generator-swatch {width:14px;height:14px;border:1px solid var(--color-border);border-radius:3px}
+.mcpskins-generator-previews {display:grid;grid-template-columns:1fr 1fr;gap:20px;margin:14px 0}
+.mcpskins-generator-previews figure {margin:0;min-width:0;overflow-wrap:anywhere}
+.mcpskins-generator-previews figcaption {font-weight:700;margin-bottom:8px}
+.mcpskins-generator-previews img {display:block;max-width:100%;width:100%;height:auto;margin-bottom:12px;border:1px solid var(--color-border);box-sizing:border-box}
+.mcpskins-image-generator .mcpskins-asset-actions {display:flex;gap:8px;margin:16px 0 4px}
+@media(max-width:600px) {.mcpskins-generator-controls {grid-template-columns:repeat(2,minmax(0,1fr))}.mcpskins-generator-previews {grid-template-columns:1fr}}
 .mcpskins-animation {max-height:72vh;overflow:auto;container-type:inline-size;font-size:13px}
 .mcpskins-animation h3 {font-size:14px;font-weight:700;border-top:1px solid var(--color-border);padding-top:12px;margin-top:14px}
 .mcpskins-animation label {display:flex;flex-direction:column;gap:4px;margin:8px 0}
@@ -5975,7 +6340,9 @@ module.exports = `
 .mcpskins-collection-advanced label {margin:9px 0}
 .mcpskins-collection-odds {border-top:1px solid var(--color-border);padding-top:8px}
 .mcpskins-recent-packs {margin:18px 0 0}
-.mcpskins-recent-packs .mcpskins-new-pack {margin-bottom:14px}
+#mcpskins_pack .button_bar {display:flex;align-items:center;gap:4px}
+#mcpskins_pack .button_bar > .mcpskins-new-pack {margin-left:0;margin-right:auto;background:var(--color-accent);color:var(--color-accent_text)}
+#mcpskins_pack .button_bar > .mcpskins-new-pack:hover {filter:brightness(1.12)}
 .mcpskins-recent-packs h3 {font-size:14px;margin:0 0 8px}
 .mcpskins-recent-scroll {max-height:240px;overflow:auto;border:1px solid var(--color-border);border-radius:3px}
 .mcpskins-recent-packs table {border-collapse:collapse;width:100%;text-align:left;font-size:13px}

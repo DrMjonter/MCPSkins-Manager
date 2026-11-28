@@ -360,7 +360,9 @@ test('New Pack creates the layout, saves metadata, opens it, and remembers it', 
     const dialogs = dialogEnvironment(t);
     controller.configure();
     const select = dialogs.at(-1);
-    select.options.component.methods.createPack();
+    assert.deepEqual(select.options.buttons,['New Pack','Confirm','Cancel']);
+    assert.equal(select.options.confirmIndex,1);assert.equal(select.options.cancelIndex,2);
+    assert.equal(select.options.onButton(0),false);
     const dialog = dialogs.at(-1);
     assert.equal(dialog.id, 'mcpskins_new_pack');
     dialog.options.onConfirm({parent_directory: root, pack_folder: 'TeamPack', pack_namespace: 'TEAM', pack_title: 'Team Skins', pack_author: 'Our Team'});
@@ -385,7 +387,7 @@ test('canceling unsaved edits during New Pack leaves the filesystem untouched', 
     controller.manager.clear();
     controller.edit('label', 'Keep me');
     controller.configure();
-    dialogs.at(-1).options.component.methods.createPack();
+    dialogs.at(-1).options.onButton(0);
     const dialog = dialogs.at(-1);
     dialog.options.onConfirm({parent_directory: root, pack_folder: 'Canceled', pack_namespace: 'test'});
     await new Promise(resolve => setImmediate(resolve));
@@ -515,6 +517,23 @@ test('model bridge preserves a project already open with unsaved work', t => {
     ModelProject.all.push({export_path: path.resolve('skin.geo.json'), select() { selected = true; }});
     bridge.openModel({model: path.resolve('skin.geo.json'), texture: 'missing.png'}, fs);
     assert.equal(selected, true);
+});
+
+test('Open Model hides arms and extended mags once and respects later manual visibility choices',async t=>{
+    const {root}=setup(t),bridge=new BlockbenchBridge(path);t.after(()=>bridge.dispose());
+    const file=path.join(root,'visibility.geo.json');fs.writeFileSync(file,'{}');
+    const armPart={visibility:true,mesh:{visible:true}},magPart={visibility:true,mesh:{visible:true}},stockPart={visibility:true,mesh:{visible:true}};
+    const arm={name:'righthand',visibility:true,children:[armPart]},mag={name:'mag_extended_2',visibility:true,children:[magPart]},stock={name:'mag_standard',visibility:true,children:[stockPart]};
+    const project={export_path:file,groups:[arm,mag,stock],select(){global.Project=this;}};
+    const old=global.loadModelFile;global.loadModelFile=()=>{global.Project=project;ModelProject.all.push(project);Codecs.bedrock.emit('parsed',{});};
+    t.after(()=>{if(old===undefined)delete global.loadModelFile;else global.loadModelFile=old;});
+    bridge.openModel({model:file,texture:path.join(root,'missing.png')},fs);
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(arm.visibility,false);assert.equal(armPart.visibility,false);assert.equal(magPart.visibility,false);assert.equal(stockPart.visibility,true);
+    assert.equal(bridge.pending,null);assert.equal(Codecs.bedrock.listenerCount('parsed'),0);
+    arm.visibility=armPart.visibility=armPart.mesh.visible=true;
+    bridge.openModel({model:file,texture:path.join(root,'missing.png')},fs);
+    assert.equal(arm.visibility,true);assert.equal(armPart.visibility,true);assert.equal(fs.readFileSync(file,'utf8'),'{}');
 });
 
 test('newly opened model binds only its own skin texture and removes listeners', async t => {
@@ -727,10 +746,13 @@ test('generated plugin registers, loads, cleans up and reloads without leaking h
     for (let i = 0; i < 2; i++) {
         plugin.onload();
         assert.equal(listeners.size, 2);
-        assert.deepEqual(counts, {actions: 7, panels: 1, css: 1});
+        assert.deepEqual(counts, {actions: 8, panels: 1, css: 1});
         assert.equal(registered.get('mcpskins_duplicate_texture_frame').name, 'Duplicate Current Frame');
         assert.equal(registered.get('mcpskins_duplicate_texture_frame').category, 'textures');
         assert.equal(registered.get('mcpskins_duplicate_texture_frame').keybind.key, -1);
+        assert.equal(registered.get('mcpskins_generate_icons').name, 'Generate Icons / HUD');
+        assert.equal(registered.get('mcpskins_generate_icons').category, 'textures');
+        assert.equal(registered.get('mcpskins_generate_icons').condition(), false);
         assert.deepEqual(menus.slice(-2), ['tools', 'file']);
         registered.get('mcpskins_show').click();
         assert.equal(views.at(-1).state.ready, false);
@@ -2594,4 +2616,55 @@ test('status skipping suppresses entry and variant warnings while retaining pack
     assert.equal(report.issues.some(issue=>issue.skinId),false);
     const {healthComponent}=require('../src/ui/health');const component=healthComponent(report,()=>{},()=>{}),view=new Vue({...component,...Vue.compile(component.template)});
     const flatten=node=>[node,...(node.children||[]).flatMap(flatten)];assert.ok(flatten(view._render()).some(node=>node.text?.includes('1 skin(s) skipped')));view.$destroy();
+});
+
+test('icon generator previews, confirms replacements, protects painted destinations, and saves only chosen images',async t=>{
+    const {controller,globals,png,asset}=healthySavedPack(t),dialogs=dialogEnvironment(t);
+    await controller.select(controller.manager.state.rows[0]);
+    const project={textures:[]};global.Project=project;ModelProject.all.push(project);
+    controller.openModel=async()=>({texture:asset('.png')});
+    controller.nativeAnimations.wait=async()=>({project,texture:{}});
+    const source={},generated={icon:{url:'data:image/png;base64,icon',bytes:png(256,256)},hud:{url:'data:image/png;base64,hud',bytes:png(384,128)}};
+    let renders=0;controller.imageRenderer=()=>{renders++;return source;};controller.imageRaster=()=>({compose(input){assert.equal(input,source);return generated;}});
+    await controller.openIconGenerator();const dialog=dialogs.at(-1),component=dialog.options.component,state=component.data().g,actions=component.methods;
+    assert.equal(state.angle,45);assert.equal(state.side,'west');assert.equal(state.icon,generated.icon.url);assert.equal(renders,1);
+    assert.equal(controller.manager.state.iconGenerating,false);
+    const Vue=installedVue();
+    if(Vue) {
+        const warnings=[],warn=Vue.config.warnHandler,error=Vue.config.errorHandler;
+        Vue.config.warnHandler=value=>warnings.push(value);Vue.config.errorHandler=e=>warnings.push(e.message);
+        try {const view=new Vue({...component,...Vue.compile(component.template)});assert.ok(view._render());state.glow=true;assert.ok(view._render());view.$destroy();assert.deepEqual(warnings,[]);}
+        finally {Vue.config.warnHandler=warn;Vue.config.errorHandler=error;}
+    }
+    const original=fs.readFileSync(asset('_icon.png'));
+    let saving=actions.save();assert.equal(globals.prompt.options.title,'Replace Images');globals.prompt.callback(1);await saving;
+    assert.deepEqual(fs.readFileSync(asset('_icon.png')),original);
+    project.textures.push({path:asset('_icon.png'),saved:false});await actions.save();assert.match(state.error,/open icon or HUD texture edits/);project.textures=[];
+    actions.edit('saveHud',{target:{type:'checkbox',checked:false}});
+    saving=actions.save();globals.prompt.callback(0);await saving;
+    assert.deepEqual(fs.readFileSync(asset('_icon.png')),generated.icon.bytes);assert.deepEqual(fs.readFileSync(asset('_hud.png')),png(96,32));assert.match(state.status,/Saved.*_icon.png/);
+    saving=actions.save();fs.appendFileSync(asset('_icon.png'),'another editor');globals.prompt.callback(0);await saving;assert.match(state.error,/changed/);
+    dialog.options.onCancel();assert.equal(controller.dialogs.has(dialog),false);
+});
+
+test('generator toolbar action follows the active project and respects canceled unsaved edits',async t=>{
+    const {controller,repository,asset,globals}=healthySavedPack(t);
+    const first=controller.manager.state.rows[0];
+    const saved=repository.save({...controller.manager.state.draft,weapon:'tacz:uzi',label:'Other',collection:'Test',description:'Other'});
+    controller.manager.reload();const other=controller.manager.state.rows.find(row=>row.skin.id===saved.id);
+    await controller.select(other);
+    const project={mcpskins_asset:{texture:asset('.png')},textures:[]};global.Project=project;
+    assert.equal(controller.projectSkin().key,first.key);
+    let opened=0;controller.openIconGenerator=()=>{opened++;assert.equal(controller.manager.selected.skin.id,first.skin.id);};
+    controller.edit('description','Pending edits');
+    const canceled=controller.openIconGeneratorFromProject();assert.ok(globals.prompt);globals.prompt.callback(2);await canceled;
+    assert.equal(opened,0);assert.equal(controller.manager.selected.skin.id,other.skin.id);
+    const accepted=controller.openIconGeneratorFromProject();globals.prompt.callback(1);await accepted;
+    assert.equal(opened,1);
+    global.Project={textures:[{path:asset('.png')}]};assert.equal(controller.projectSkin().key,first.key);
+    global.Project={export_path:asset('.geo.json'),textures:[]};assert.equal(controller.projectSkin().key,first.key);
+    global.Project={export_path:asset('.json'),textures:[]};assert.equal(controller.projectSkin().key,first.key);
+    global.Project={textures:[{path:asset('_icon.png')}]};assert.equal(controller.projectSkin(),null);
+    await controller.openIconGeneratorFromProject();assert.equal(opened,1);
+    global.Project=null;assert.equal(controller.projectSkin(),null);
 });
