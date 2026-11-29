@@ -1,19 +1,22 @@
 'use strict';
-function exportComponent(selection,exportPack) {
+function exportComponent(selection,exportPack,preferences=null,actions={}) {
     return {
-        data() {return {e:selection.state,inventory:selection.inventory};},
+        data() {return {e:selection.state,inventory:selection.inventory,preferences};},
         computed:{
+            presets(){return this.preferences?.settings.presets.exports || [];},
             collections(){return selection.groups('collection');},statuses(){return selection.groups('status');},
             rows(){const term=this.e.search.trim().toLowerCase();return this.inventory.rows.filter(row=>(row.skin.name+' '+row.skin.id+' '+row.collection+' '+row.weapon).toLowerCase().includes(term));}
         },
         methods:{
             checked(rows){return rows.length>0 && rows.every(row=>this.e.selected.includes(row.key));},
             mixed(rows){return rows.some(row=>this.e.selected.includes(row.key)) && !this.checked(rows);},
-            toggleGroup(rows,event){selection.toggle(rows,event.target.checked);},all(value){selection.all(value);},
+            toggleGroup(rows,event){this.e.preset='';selection.toggle(rows,event.target.checked);},all(value){this.e.preset='';selection.all(value);},
+            preset(event){actions.preset?.(event.target.value);},savePreset(){actions.savePreset?.();},
             version(event){selection.version(event.target.value);},exportPack(full){return exportPack(full);}
         },
         template:`<section class="mcpskins-export">
             <p>Exports saved files. Save painted textures and models in Blockbench before exporting.</p>
+            <div class="mcpskins-preset-toolbar"><label>Preset<select :value="e.preset || ''" :disabled="e.busy" @change="preset"><option value="">All skins / Custom</option><option v-for="preset in presets" :key="preset.id" :value="preset.id">{{preset.name}}</option></select></label><button type="button" :disabled="e.busy" @click="savePreset">Save Selection as Preset</button></div>
             <div class="mcpskins-export-name"><label>Pack version<input :value="e.version" @input="version" :disabled="e.busy" placeholder="1.0.0"></label><label>ZIP filename<input v-model="e.filename" :disabled="e.busy" spellcheck="false"></label></div>
             <p v-if="inventory.errors.length" class="mcpskins-health-warning">Some skin registries could not be read. Fix them before Export Pack. Export Full can still back up the pack.</p>
             <div class="mcpskins-export-toolbar"><strong>{{e.selected.length}} of {{inventory.rows.length}} skins selected</strong><button type="button" :disabled="e.busy" @click="all(true)">Select All</button><button type="button" :disabled="e.busy" @click="all(false)">Select None</button></div>

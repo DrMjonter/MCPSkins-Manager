@@ -19,15 +19,23 @@ function sortedStatuses(custom=[]) {
     return [UNASSIGNED,...Object.entries(availableStatuses(custom)).map(([id,info])=>({...info,id}))]
         .sort((a,b)=>a.order-b.order || a.label.localeCompare(b.label) || String(a.id).localeCompare(String(b.id)));
 }
-function newCustomStatus(values,custom=[]) {
+function customStatusValues(values,custom=[]) {
     const label=String(values.name || '').trim(),order=String(values.order ?? '').trim();
     const color=typeof values.color==='string'?values.color:values.color && values.color.toHexString();
     if(!label || label.length>64) throw new Error('Enter a status name from 1 to 64 characters.');
     if(sortedStatuses(custom).some(status=>status.label.toLowerCase()===label.toLowerCase())) throw new Error('A status with that name already exists.');
     if(!/^-?[0-9]+$/.test(order) || !Number.isSafeInteger(Number(order))) throw new Error('Sort order must be a whole number within the safe range.');
     if(typeof color!=='string' || !/^#[a-f0-9]{6}$/i.test(color)) throw new Error('Choose a six-digit flag color.');
+    return {label,color:color.toUpperCase(),order:Number(order)};
+}
+function newCustomStatus(values,custom=[]) {
+    const info=customStatusValues(values,custom);
     let id;do {id='custom_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10);} while(custom.some(status=>status.id===id));
-    return {id,label,color:color.toUpperCase(),order:Number(order)};
+    return {id,...info};
+}
+function updatedCustomStatus(id,values,custom=[]) {
+    if(!custom.some(status=>status.id===id))throw new Error('This custom status is no longer available.');
+    return {id,...customStatusValues(values,custom.filter(status=>status.id!==id))};
 }
 function statusKey(paths, row) {
     return JSON.stringify([paths.path.relative(paths.pack, row.filename).replace(/\\/g, '/'), String(row.skin.id ?? '')]);
@@ -50,4 +58,4 @@ function saveStatuses(fs, paths, rows, status, custom=[]) {
     }
     return savePackMetadata(fs, paths, {skin_statuses: statuses});
 }
-module.exports = {STATUSES, UNASSIGNED, normalizeCustomStatuses, availableStatuses, sortedStatuses, newCustomStatus, statusKey, rowStatus, saveStatuses};
+module.exports = {STATUSES, UNASSIGNED, normalizeCustomStatuses, availableStatuses, sortedStatuses, newCustomStatus, updatedCustomStatus, statusKey, rowStatus, saveStatuses};

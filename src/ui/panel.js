@@ -12,10 +12,11 @@ const {variantEditor} = require('./variant-editor');
 const {fieldHelp} = require('./field-help');
 const {weaponPicker} = require('./weapon-picker');
 const {collectionPicker} = require('./collection-picker');
-const LIGHT_PALETTES = {
-    'Frutiger Aero': {panel: '#E8F5FC', field: '#F7FCFF', text: '#163C57', muted: '#456A80', border: '#A5C7DA', accent: '#087DB9', selected: '#B8DEF5'},
-    Neo: {...THEMES.Neo, muted: '#526B7C', accent: '#B94229'},
-    Soft: {...THEMES.Soft, muted: '#665E77', accent: '#73529D'}
+const PANEL_PALETTES = {
+    'Frutiger Aero': {panel:'#DFEFF9',field:'#F9FDFF',text:'#183E5B',muted:'#304C65',border:'#7FAAC9',accent:'#176AB3',selected:'#B5D8F5'},
+    Dark: {panel:'#090A0C',field:'#020304',text:'#E9EBEF',muted:'#A0A5AE',border:'#2A2E35',accent:'#91B8FF',selected:'#1A2C45'},
+    Neo: {panel:'#E6F1F0',field:'#F8FCFB',text:'#203E45',muted:'#426168',border:'#92BBB9',accent:'#AC4430',selected:'#B6DAD8'},
+    Soft: {panel:'#F7EFF5',field:'#FFFAFD',text:'#493248',muted:'#6E5469',border:'#CBA9C1',accent:'#88436E',selected:'#E7C7DD'}
 };
 
 function panelComponent(controller) {
@@ -72,7 +73,7 @@ function panelComponent(controller) {
                 return draft.weapon ? `${prefix || '…'} | ${draft.label.trim() || '…'}` : draft.label || 'New skin';
             },
             palette() {
-                const theme = LIGHT_PALETTES[this.s.theme] || THEMES[this.s.theme];
+                const theme = PANEL_PALETTES[this.s.theme] || THEMES[this.s.theme];
                 const size = PREVIEW_SIZES[this.s.settings.appearance.previewSize];
                 const sizing = {'--mc-list-limit':this.listMaximum+'px','--mc-preview-size':size+'px','--mc-hud-size':Math.round(size/3)+'px'};
                 if (!theme) return sizing;
@@ -164,7 +165,7 @@ function panelComponent(controller) {
             changeTheme(event) { controller.changeTheme(event.target.value); }
         },
         template: `
-        <div class="mcpskins" :class="{'mcpskins-compact':s.settings.appearance.compact,'mcpskins-aero':s.theme === 'Frutiger Aero','mcpskins-light':s.theme === 'Neo' || s.theme === 'Soft','mcpskins-neo':s.theme === 'Neo','mcpskins-soft':s.theme === 'Soft'}" :style="palette">
+        <div class="mcpskins" :class="{'mcpskins-compact':s.settings.appearance.compact,'mcpskins-aero':s.theme === 'Frutiger Aero','mcpskins-dark':s.theme === 'Dark','mcpskins-light':s.theme === 'Neo' || s.theme === 'Soft','mcpskins-neo':s.theme === 'Neo','mcpskins-soft':s.theme === 'Soft'}" :style="palette">
             <header class="mcpskins-header">
                 <div class="mcpskins-brand"><strong>{{pluginTitle}}</strong><button v-if="s.update" type="button" class="mcpskins-update-button" @click="command('openUpdate')" :title="'Update available: v' + s.update.version + '. Open GitHub release.'" :aria-label="'Update available: v' + s.update.version + '. Open GitHub release.'"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 16V3m-5 5l5-5 5 5M4 16v5h16v-5"/></svg></button><span class="mcpskins-muted"> · Made by Mjonter</span></div>
                 <div class="mcpskins-pack-heading">

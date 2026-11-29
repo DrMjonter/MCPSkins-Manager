@@ -1,4 +1,5 @@
 'use strict';
+const {generatorOptions}=require('../domain/render-options');
 const {assetSelection}=require('./preparation');
 const {pngSize,writeBundle}=require('./animation');
 const {assertNoSymbolicLinks,isFile,readJSON}=require('../storage/files');
@@ -16,17 +17,6 @@ function fitImage(width,height,canvasWidth,canvasHeight,padding) {
     const scale=Math.min((canvasWidth-2*padding)/width,(canvasHeight-2*padding)/height);
     if(!Number.isFinite(scale) || scale<=0) throw new Error('Padding leaves no room for the image.');
     return {x:(canvasWidth-width*scale)/2,y:(canvasHeight-height*scale)/2,width:width*scale,height:height*scale};
-}
-function generatorOptions(value={}) {
-    const number=(key,fallback,min,max)=>{
-        const n=Number(value[key]??fallback);
-        if(!Number.isFinite(n) || n<min || n>max) throw new Error(key+' must be between '+min+' and '+max+'.');
-        return n;
-    };
-    const iconSize=number('iconSize',256,64,1024),hudHeight=number('hudHeight',128,32,512);
-    if(!Number.isInteger(iconSize) || !Number.isInteger(hudHeight)) throw new Error('Image sizes must be whole numbers.');
-    return {iconSize,hudHeight,angle:number('angle',45,-180,180),padding:number('padding',6,0,25),
-        glow:!!value.glow,strength:number('strength',35,0,100),flip:!!value.flip};
 }
 function imagePlan(fs,paths,draft,images) {
     const {folder,id}=assetSelection(paths,draft),entries=[];

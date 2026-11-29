@@ -3,10 +3,10 @@ const {isFile} = require('../storage/files');
 const {hideDefaultParts} = require('./model-visibility');
 
 class BlockbenchBridge {
-    constructor(path) { this.path = path; this.listeners = []; this.pending = null; this.visibilityPrepared=new WeakSet(); }
+    constructor(path,visibilityOptions=()=>({})) { this.path = path; this.listeners = []; this.pending = null; this.visibilityPrepared=new WeakSet();this.visibilityOptions=visibilityOptions; }
     prepareVisibility(project) {
         if(this.visibilityPrepared.has(project))return;
-        hideDefaultParts(project);this.visibilityPrepared.add(project);
+        hideDefaultParts(project,globalThis,this.visibilityOptions());this.visibilityPrepared.add(project);
     }
     same(a, b) { return Boolean(a && b) && this.path.resolve(a) === this.path.resolve(b); }
     bindTexture(project, files) {

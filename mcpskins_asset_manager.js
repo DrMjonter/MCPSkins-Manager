@@ -123,13 +123,16 @@ const {CollectionRepository} = require("src/storage/collections.js");
 const {CollectionEditor} = require("src/state/collections.js");
 const {collectionComponent} = require("src/ui/collections.js");
 const {settingsComponent} = require("src/ui/settings.js");
+const {presetEditor}=require("src/ui/preset-editor.js");
+const {savedPreset,iconValues,exportValues,matchesExport,captureExport}=require("src/domain/presets.js");
 const {SETTINGS, settingsFrom} = require("src/domain/preferences.js");
 const {loadPackSettings, savePackSettings} = require("src/storage/settings.js");
+const {detectedNamespace,scanPacks}=require("src/storage/pack-browser.js");
 const {loadPackMetadata, savePackMetadata,metadataFile} = require("src/storage/pack-metadata.js");
 const {newPackPaths, createPack} = require("src/storage/new-pack.js");
 const {RECENT_PACKS, recentPacks, rememberPack} = require("src/storage/recent-packs.js");
 const {atomicJSON, isDirectory} = require("src/storage/files.js");
-const {availableStatuses, sortedStatuses, newCustomStatus, saveStatuses} = require("src/domain/status.js");
+const {availableStatuses, sortedStatuses, newCustomStatus, updatedCustomStatus, saveStatuses} = require("src/domain/status.js");
 const {customStatusComponent} = require("src/ui/custom-status.js");
 const {checkPack} = require("src/assets/health.js");
 const {healthSnapshot, healthSummary, healthIssueKey, applyHealthIgnores} = require("src/assets/health-monitor.js");
@@ -152,10 +155,11 @@ class Controller {
     constructor(nativeRequire, storage = localStorage, options = {}) {
         this.manager = new Manager();
         this.updates = new UpdateChecker(VERSION, options);
+        this.updateOptions=options;
         this.nativeAnimations = new NativeAnimations(); this.animations = new Map(); this.raster = options.raster || null;
         this.imageRenderer=options.imageRenderer || renderSkin;this.imageRaster=options.imageRaster || iconRaster;
         this.desktop = new Desktop(nativeRequire);
-        this.bridge = new BlockbenchBridge(this.desktop.path);
+        this.bridge = new BlockbenchBridge(this.desktop.path,()=>this.manager.state.settings.assets);
         this.storage = storage;
         this.timer = null;
         this.healthTimer = null; this.healthPoll = null; this.healthRepository = null; this.healthStamp = null; this.healthReport = null;
@@ -185,7 +189,6 @@ class Controller {
         }
     }
     start() {
-        this.checkForUpdates();
         if (!this.healthPoll) {
             this.healthPoll = setInterval(() => { this.updateHealth(); this.updateLODStatus(); this.animations.forEach(session => session.poll()); this.nativeAnimations.poll(); }, 3000);
             if (this.healthPoll && typeof this.healthPoll.unref === 'function') this.healthPoll.unref();
@@ -197,6 +200,7 @@ class Controller {
         if (!storedSettings && preferences && (preferences.theme === 'Blockbench' || Object.hasOwn(THEMES,preferences.theme))) settings.appearance.theme = preferences.theme;
         this.manager.state.settings = settings;
         this.manager.state.theme = settings.appearance.theme;
+        this.checkForUpdates();
         if (!preferences) return;
         if (!preferences.root) return;
         try {
@@ -218,8 +222,9 @@ class Controller {
         }
     }
     async checkForUpdates() {
-        const update = await this.updates.check();
-        if (!this.disposed) this.manager.state.update = update;
+        if(!this.manager.state.settings.general.updateNotifications || this.disposed)return null;
+        const checker=this.updates,update = await checker.check();
+        if (!this.disposed && this.updates===checker && this.manager.state.settings.general.updateNotifications) this.manager.state.update = update;
         return update;
     }
     openUpdate() {
@@ -265,10 +270,17 @@ class Controller {
         const connection = this.desktop.connect(root);
         return {...connection, ...loadPackSettings(connection.fs, this.desktop.path, connection.root)};
     }
-    readPackDirectory(directory) {
+    scanPackRoot(root) {
+        const connection=this.readRoot(root);
+        return {...connection,packs:scanPacks(connection.fs,this.desktop.path,connection.root)};
+    }
+    readPackDirectory(directory, namespace = '') {
         const selected = packDirectorySelection(this.desktop.path, directory);
         const connection = this.readRoot(selected.root);
         if (!isDirectory(connection.fs, selected.directory)) throw new Error('The selected pack directory does not exist.');
+        const recent=recentPacks(this.desktop.path,this.getStored(RECENT_PACKS)).find(entry=>this.desktop.path.relative(entry.directory,selected.directory)==='');
+        const preferred=namespace || recent?.namespace || (connection.settings.pack_folder===selected.folder?connection.settings.pack_namespace:'');
+        connection.settings={pack_folder:selected.folder,pack_namespace:detectedNamespace(connection.fs,this.desktop.path,selected.directory,preferred)};
         let author = '';
         try {
             const paths = new PackPaths(this.desktop.path, selected.root, selected.folder, connection.settings.pack_namespace);
@@ -415,6 +427,13 @@ class Controller {
             const repository=this.manager.repository,metadata=loadPackMetadata(repository.fs,repository.paths);
             const inventory=exportInventory(repository.fs,repository.paths,metadata,this.manager.state.settings.customStatuses);
             const selection=new ExportSelection(inventory,metadata),state=selection.state;
+            const applyPreset=id=>{
+                const preset=this.manager.state.settings.presets.exports.find(p=>p.id===id);
+                state.preset=preset?.id || '';
+                state.selected=inventory.rows.filter(row=>!preset || matchesExport(preset,inventory,row)).map(row=>row.key);
+                state.notice=preset && !state.selected.length?'No skins match this preset.':'';
+            };
+            state.preset='';applyPreset(this.manager.state.settings.presets.defaultExport);
             let canceled=false;
             const cancel=()=>{canceled=true;};this.cancelPackExport=cancel;
             const exportPack=async full=>{
@@ -450,7 +469,8 @@ class Controller {
                 finally {state.busy=false;state.progress='';}
             };
             const close=()=>{cancel();dialog.hide();return false;};
-            const dialog=new Dialog('mcpskins_export',{title:'Export Pack',width:1000,buttons:[],component:exportComponent(selection,exportPack),onConfirm:close,onCancel:close});
+            const dialog=new Dialog('mcpskins_export',{title:'Export Pack',width:1000,buttons:[],component:exportComponent(selection,exportPack,this.manager.state,
+                {preset:applyPreset,savePreset:()=>this.editPreset('exports',null,captureExport(selection),preset=>applyPreset(preset.id))}),onConfirm:close,onCancel:close});
             this.dialogs.add(dialog);dialog.show();return dialog;
         });
     }
@@ -545,13 +565,14 @@ class Controller {
         this.removeDialog('mcpskins_pack');
         const s = this.manager.state;
         this.rememberRecentPack();
-        const dialog = packDialog({directory: s.root ? this.desktop.path.join(s.root, s.folder) : '', namespace: s.namespace, author: typeof s.packMetadata.author === 'string' ? s.packMetadata.author : ''}, directory => this.readPackDirectory(directory),
+        const dialog = packDialog({root:s.root,directory: s.root ? this.desktop.path.join(s.root, s.folder) : '', namespace: s.namespace}, (directory,namespace) => this.readPackDirectory(directory,namespace),
             async (values, connection) => {
                 const {root, folder, directory} = packDirectorySelection(this.desktop.path, values.pack_directory);
                 const namespace = String(values.pack_namespace || '').trim().toLowerCase();
                 if (!validComponent(namespace)) throw new Error('Pack Namespace must be a single folder component.');
                 const paths = values.create_pack ? newPackPaths(this.desktop.path, root, folder, namespace) : new PackPaths(this.desktop.path, root, folder, namespace);
                 connection = values.create_pack ? this.desktop.connect(root) : connection && connection.packDirectory === directory ? connection : this.readPackDirectory(directory);
+                if(!values.create_pack && !isDirectory(connection.fs,directory))throw new Error('The selected pack directory does not exist. Reopen Select Pack to refresh the list.');
                 const switching = !s.ready || paths.root !== s.root || folder !== s.folder || namespace !== s.namespace;
                 const apply = () => {
                     if (values.create_pack) createPack(connection.fs, paths, values);
@@ -576,15 +597,15 @@ class Controller {
                 if (switching) return this.transition(apply);
                 apply();
                 return true;
-            }, recentPacks(this.desktop.path, this.getStored(RECENT_PACKS)), (directory, author, connection) => this.savePackAuthor(directory, author, connection), submit => {
+            }, recentPacks(this.desktop.path, this.getStored(RECENT_PACKS)), (directory, author, connection) => this.savePackAuthor(directory, author, connection), (submit,root) => {
                 this.removeDialog('mcpskins_new_pack');
-                const createDialog = newPackDialog(s.root, values => {
+                const createDialog = newPackDialog(root || s.root, values => {
                     const paths = newPackPaths(this.desktop.path, values.parent_directory, values.pack_folder, values.pack_namespace);
                     return submit({...values, pack_directory: paths.pack, pack_namespace: paths.namespace, create_pack: true}, null);
                 }, () => { if (!this.disposed) dialog.show(); });
                 this.dialogs.add(createDialog);
                 return createDialog;
-            });
+            }, root=>this.scanPackRoot(root));
         this.dialogs.add(dialog);
     }
     edit(key, value) {
@@ -641,6 +662,10 @@ class Controller {
         const settings = this.manager.state.settings;
         this.manager.state.settings = settingsFrom({...settings,[section]:{...settings[section],[key]:value}});
         this.persist(SETTINGS,this.manager.state.settings);
+        if(section==='general' && key==='updateNotifications') {
+            if(!this.manager.state.settings.general.updateNotifications){this.updates.dispose();this.manager.state.update=null;}
+            else {if(this.updates.disposed)this.updates=new UpdateChecker(VERSION,this.updateOptions);this.checkForUpdates();}
+        }
         if (section === 'health') {
             this.healthStamp = null;
             if (this.manager.state.settings.health.live) this.updateHealth(true);
@@ -659,6 +684,8 @@ class Controller {
             this.manager.state.theme = settings.appearance.theme;
             this.persist(SETTINGS,settings);
             this.persist(PREFERENCES,{root:this.manager.state.root,theme:settings.appearance.theme});
+            if(this.updates.disposed)this.updates=new UpdateChecker(VERSION,this.updateOptions);
+            this.checkForUpdates();
             this.healthStamp = null;
             this.updateHealth(true);
             return true;
@@ -668,7 +695,9 @@ class Controller {
         if (this.disposed) return;
         this.removeDialog('mcpskins_settings');
         const dialog = new Dialog('mcpskins_settings', {title:'Settings',width:760,buttons:[],
-            component:settingsComponent(this.manager.state,(section,key,value) => this.updateSettings(section,key,value),url => { if (!this.disposed) Blockbench.openLink(url); },() => this.factoryReset(),() => dialog.hide())});
+            component:settingsComponent(this.manager.state,(section,key,value) => this.updateSettings(section,key,value),url => { if (!this.disposed) Blockbench.openLink(url); },() => this.factoryReset(),() => dialog.hide(),
+                {create:()=>this.createCustomStatus(),edit:id=>this.createCustomStatus(id),remove:id=>this.removeCustomStatus(id)},
+                {edit:(kind,id)=>this.editPreset(kind,id),remove:(kind,id)=>this.removePreset(kind,id),default:(kind,id)=>this.setDefaultPreset(kind,id)})});
         this.dialogs.add(dialog); dialog.show(); return dialog;
     }
     showShortcuts() {
@@ -705,7 +734,14 @@ class Controller {
         return true;
     }
     saveNow() {
+        const isNew=this.manager.selection.length<=1 && !this.manager.selected;
+        const progress=this.manager.state.draft.progress ?? this.manager.state.settings.defaults.progress;
         const result = this.manager.save();
+        if(isNew && progress && Object.hasOwn(availableStatuses(this.manager.state.settings.customStatuses),progress) && this.manager.selected) {
+            const repository=this.manager.repository;
+            this.manager.state.packMetadata=saveStatuses(repository.fs,repository.paths,[this.manager.selected],progress,this.manager.state.settings.customStatuses);
+            if(this.manager.state.settings.health.live)this.updateHealth(true);
+        }
         this.manager.state.notice = '';
         this.remember();
         this.updatePreviews();
@@ -985,8 +1021,9 @@ class Controller {
                 const loaded=await this.nativeAnimations.wait(files.texture,(a,b)=>this.bridge.same(a,b));
                 if(!loaded || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) return;
                 const project=loaded.project,raster=this.imageRaster();
-                const state={id:selection.id,side:'west',iconSize:256,hudHeight:128,angle:45,padding:6,glow:false,strength:35,flip:false,
-                    color:defaultColor(draft.rarity,this.manager.state.rarities),saveIcon:true,saveHud:true,icon:'',hud:'',busy:false,error:'',status:''};
+                const initialPreset=this.manager.state.settings.presets.icons.find(p=>p.id===this.manager.state.settings.presets.defaultIcon);
+                const state={...iconValues(initialPreset || {}),preset:initialPreset?.id || '',id:selection.id,
+                    color:defaultColor(draft.rarity,this.manager.state.rarities),icon:'',hud:'',busy:false,error:'',status:''};
                 let source,images,timer,closed=false;
                 const valid=()=>{
                     if(closed || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) throw new Error('Reopen the generator for the selected skin.');
@@ -1002,6 +1039,11 @@ class Controller {
                         if(this.nativeAnimations.get('Project')!==project) throw new Error('Select this skin\'s model tab before refreshing the render.');
                         source=this.imageRenderer(project,state.side);compose();
                     } catch(error) {images=null;state.error=error.message;}
+                };
+                const applyPreset=id=>{
+                    if(state.busy)return;
+                    const preset=this.manager.state.settings.presets.icons.find(p=>p.id===id);
+                    Object.assign(state,iconValues(preset || {}),{preset:preset?.id || ''});refresh();
                 };
                 const canWrite=plan=>{
                     valid();
@@ -1035,12 +1077,13 @@ class Controller {
                 const close=()=>{if(state.busy)return false;closed=true;clearTimeout(timer);source=null;images=null;this.dialogs.delete(dialog);};
                 this.removeDialog('mcpskins_icon_generator');
                 const dialog=new Dialog('mcpskins_icon_generator',{title:'Generate Icons / HUD',width:800,buttons:['Close'],confirmIndex:0,cancelIndex:0,onConfirm:close,onCancel:close,
-                    component:iconGeneratorComponent(state,{refresh,save,edit:(key,value)=>{
+                    component:iconGeneratorComponent(state,{refresh,save,preset:applyPreset,
+                        savePreset:()=>{if(!state.busy && compose())this.editPreset('icons',null,state,preset=>applyPreset(preset.id));},edit:(key,value)=>{
                         if(state.busy)return;
-                        state[key]=value;state.status='';
+                        state[key]=value;state.status='';state.preset='';
                         if(key==='side') refresh();
                         else if(key!=='saveIcon' && key!=='saveHud') {clearTimeout(timer);timer=setTimeout(()=>{if(!closed && !this.disposed)compose();},120);}
-                    }})});
+                    }},this.manager.state)});
                 this.dialogs.add(dialog);refresh();dialog.show();return dialog;
             } finally {this.manager.state.iconGenerating=false;}
         });
@@ -1131,20 +1174,83 @@ class Controller {
             Blockbench.showQuickMessage(`${rows.length} skin${rows.length === 1 ? '' : 's'}: ${status === null ? 'Unassigned' : availableStatuses(custom)[status].label}`, 2500);
         });
     }
-    createCustomStatus() {
+    storePresets(presets) {
+        const settings=settingsFrom({...this.manager.state.settings,presets});
+        this.storage.setItem(SETTINGS,JSON.stringify(settings));this.manager.state.settings=settings;
+    }
+    setDefaultPreset(kind,id) {
+        return this.run(()=>{
+            if(!['icons','exports'].includes(kind) || this.disposed)return;
+            const presets=this.manager.state.settings.presets;
+            if(id && !presets[kind].some(p=>p.id===id))throw new Error('Choose an available preset.');
+            this.storePresets({...presets,[kind==='icons'?'defaultIcon':'defaultExport']:id});
+        });
+    }
+    removePreset(kind,id) {
+        return this.run(async()=>{
+            if(!['icons','exports'].includes(kind) || this.disposed)return false;
+            const preset=this.manager.state.settings.presets[kind].find(p=>p.id===id);if(!preset)return false;
+            const answer=await new Promise(resolve=>Blockbench.showMessageBox({title:'Remove Preset',message:'Remove "'+preset.name+'"?',buttons:['Remove','Cancel'],confirm:0,cancel:1},resolve));
+            if(answer!==0 || this.disposed)return false;
+            const current=this.manager.state.settings.presets;this.storePresets({...current,[kind]:current[kind].filter(p=>p.id!==id)});return true;
+        });
+    }
+    editPreset(kind,id=null,initial={},saved=()=>{}) {
+        if(this.disposed || !['icons','exports'].includes(kind))return;
+        const existing=id?this.manager.state.settings.presets[kind].find(p=>p.id===id):null;if(id && !existing)return;
+        this.removeDialog('mcpskins_preset_editor');
+        const values=existing || initial;
+        const state={...(kind==='icons'?iconValues(values):exportValues(values)),name:existing?.name || '',error:'',clearIndividuals:false};
+        if(kind==='exports')state.collectionsText=state.collections.map(name=>name || '(No collection)').join('\n');
+        const statuses=sortedStatuses(this.manager.state.settings.customStatuses);
+        if(kind==='exports')for(const statusId of state.statuses)if(!statuses.some(s=>(s.id || '')===statusId))statuses.push({id:statusId,label:'Unavailable status ('+statusId+')'});
+        const dialog=new Dialog('mcpskins_preset_editor',{title:(id?'Edit ':'New ')+(kind==='icons'?'Icon / HUD Preset':'Export Preset'),width:650,buttons:['Cancel','Save'],confirmIndex:1,cancelIndex:0,
+            component:presetEditor(state,kind,statuses),onConfirm:()=>{
+                try {
+                    if(this.disposed)return false;
+                    const current=this.manager.state.settings.presets;
+                    const values={...state};
+                    if(kind==='exports') {
+                        values.collections=state.collectionsText.split(/\r?\n/).map(v=>v.trim()).filter(Boolean).map(v=>v==='(No collection)'?'':v);
+                        if(state.clearIndividuals){values.include=[];values.exclude=[];}
+                    }
+                    const preset=savedPreset(kind,values,current[kind],id);
+                    this.storePresets({...current,[kind]:id?current[kind].map(p=>p.id===id?preset:p):[...current[kind],preset]});
+                    saved(preset);dialog.hide();
+                }catch(error){state.error=error.message;return false;}
+            }});
+        this.dialogs.add(dialog);dialog.show();return dialog;
+    }
+    saveCustomStatuses(customStatuses) {
+        const settings=settingsFrom({...this.manager.state.settings,customStatuses});
+        this.storage.setItem(SETTINGS,JSON.stringify(settings));
+        this.manager.state.settings=settings;this.healthStamp=null;
+        if(settings.health.live)this.updateHealth(true);
+    }
+    removeCustomStatus(id) {
+        return this.run(async()=>{
+            const status=this.manager.state.settings.customStatuses.find(status=>status.id===id);
+            if(this.disposed || !status)return false;
+            const answer=await new Promise(resolve=>Blockbench.showMessageBox({title:'Remove Custom Status',message:'Remove "'+status.label+'" from all status menus? Skins using this status will show Unassigned.',buttons:['Remove','Cancel'],confirm:0,cancel:1},resolve));
+            if(answer!==0 || this.disposed)return false;
+            this.saveCustomStatuses(this.manager.state.settings.customStatuses.filter(status=>status.id!==id));
+            return true;
+        });
+    }
+    createCustomStatus(id=null) {
         if(this.disposed) return;
+        const existing=id ? this.manager.state.settings.customStatuses.find(status=>status.id===id) : null;
+        if(id && !existing)return;
         this.removeDialog('mcpskins_custom_status');
-        const state={name:'',order:'15',color:'#6DA9E4',error:''};
-        const dialog=new Dialog('mcpskins_custom_status',{title:'Custom Status',width:440,buttons:['Cancel','Done'],confirmIndex:1,cancelIndex:0,
+        const state={name:existing?.label || '',order:String(existing?.order ?? 15),color:existing?.color || '#6DA9E4',error:''};
+        const dialog=new Dialog('mcpskins_custom_status',{title:existing?'Edit Custom Status':'Custom Status',width:440,buttons:['Cancel','Done'],confirmIndex:1,cancelIndex:0,
             component:customStatusComponent(state),onConfirm:()=>{
                 try {
                     if(this.disposed) return false;
                     const current=this.manager.state.settings;
-                    const status=newCustomStatus(state,current.customStatuses);
-                    const settings=settingsFrom({...current,customStatuses:[...current.customStatuses,status]});
-                    this.storage.setItem(SETTINGS,JSON.stringify(settings));
-                    this.manager.state.settings=settings;
-                    Blockbench.showQuickMessage('Custom status added',2500);
+                    const status=id?updatedCustomStatus(id,state,current.customStatuses):newCustomStatus(state,current.customStatuses);
+                    this.saveCustomStatuses(id?current.customStatuses.map(entry=>entry.id===id?status:entry):[...current.customStatuses,status]);
+                    Blockbench.showQuickMessage(id?'Custom status updated':'Custom status added',2500);
                     dialog.hide();
                 } catch(error) {state.error=error.message;return false;}
             }});
@@ -1383,6 +1489,7 @@ class Manager {
         this.clear();
         this.duplicateSource = row;
         const draft = this.draftForRow(row), original = draft.id;
+        draft.progress=this.state.settings.defaults.progress;
         let suffix = '_copy', number = 2;
         const folder = this.repository.paths.textures(draft.weapon), path = this.repository.paths.path;
         const exists = id => (this.repository.paths.modelForSkin(draft.weapon, id, draft.kind) && this.repository.fs.existsSync(this.repository.paths.modelForSkin(draft.weapon, id, draft.kind))) || this.state.rows.some(item => item.filename === row.filename && item.skin.id === id)
@@ -1517,15 +1624,23 @@ function sortedStatuses(custom=[]) {
     return [UNASSIGNED,...Object.entries(availableStatuses(custom)).map(([id,info])=>({...info,id}))]
         .sort((a,b)=>a.order-b.order || a.label.localeCompare(b.label) || String(a.id).localeCompare(String(b.id)));
 }
-function newCustomStatus(values,custom=[]) {
+function customStatusValues(values,custom=[]) {
     const label=String(values.name || '').trim(),order=String(values.order ?? '').trim();
     const color=typeof values.color==='string'?values.color:values.color && values.color.toHexString();
     if(!label || label.length>64) throw new Error('Enter a status name from 1 to 64 characters.');
     if(sortedStatuses(custom).some(status=>status.label.toLowerCase()===label.toLowerCase())) throw new Error('A status with that name already exists.');
     if(!/^-?[0-9]+$/.test(order) || !Number.isSafeInteger(Number(order))) throw new Error('Sort order must be a whole number within the safe range.');
     if(typeof color!=='string' || !/^#[a-f0-9]{6}$/i.test(color)) throw new Error('Choose a six-digit flag color.');
+    return {label,color:color.toUpperCase(),order:Number(order)};
+}
+function newCustomStatus(values,custom=[]) {
+    const info=customStatusValues(values,custom);
     let id;do {id='custom_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10);} while(custom.some(status=>status.id===id));
-    return {id,label,color:color.toUpperCase(),order:Number(order)};
+    return {id,...info};
+}
+function updatedCustomStatus(id,values,custom=[]) {
+    if(!custom.some(status=>status.id===id))throw new Error('This custom status is no longer available.');
+    return {id,...customStatusValues(values,custom.filter(status=>status.id!==id))};
 }
 function statusKey(paths, row) {
     return JSON.stringify([paths.path.relative(paths.pack, row.filename).replace(/\\/g, '/'), String(row.skin.id ?? '')]);
@@ -1548,7 +1663,7 @@ function saveStatuses(fs, paths, rows, status, custom=[]) {
     }
     return savePackMetadata(fs, paths, {skin_statuses: statuses});
 }
-module.exports = {STATUSES, UNASSIGNED, normalizeCustomStatuses, availableStatuses, sortedStatuses, newCustomStatus, statusKey, rowStatus, saveStatuses};
+module.exports = {STATUSES, UNASSIGNED, normalizeCustomStatuses, availableStatuses, sortedStatuses, newCustomStatus, updatedCustomStatus, statusKey, rowStatus, saveStatuses};
 
 },
 "src/domain/skin.js": function(module, exports, require) {
@@ -2017,7 +2132,8 @@ module.exports = {readJSON, atomicJSON, isFile, isDirectory, assertNoSymbolicLin
 'use strict';
 const {THEMES} = require("src/domain/constants.js");
 const {isObject} = require("src/domain/skin.js");
-const {normalizeCustomStatuses} = require("src/domain/status.js");
+const {normalizeCustomStatuses,availableStatuses} = require("src/domain/status.js");
+const {presetLists}=require("src/domain/presets.js");
 const SETTINGS = 'mcpskins_asset_manager.settings.v1';
 const themes = ['Blockbench', ...Object.keys(THEMES)];
 const PREVIEW_SIZES = {small:160, medium:256, large:384};
@@ -2027,17 +2143,89 @@ function settingsFrom(value) {
     const assets = isObject(source.assets) ? source.assets : {};
     const text = key => typeof defaults[key] === 'string' ? defaults[key] : '';
     const bool = (object,key,fallback) => typeof object[key] === 'boolean' ? object[key] : fallback;
-    return {customStatuses:normalizeCustomStatuses(source.customStatuses),defaults:{rarity:text('rarity') || 'common', collection:text('collection'), author:text('author'), is_new:bool(defaults,'is_new',true), unlocked:bool(defaults,'unlocked',false)},
-        assets:{createSpecular:bool(assets,'createSpecular',true),createNormal:bool(assets,'createNormal',true)},
+    const customStatuses=normalizeCustomStatuses(source.customStatuses);
+    return {customStatuses,presets:presetLists(isObject(source.presets)?source.presets:{}),general:{updateNotifications:bool(isObject(source.general)?source.general:{},'updateNotifications',true)},
+        defaults:{rarity:text('rarity') || 'common', collection:text('collection'), author:text('author'),progress:Object.hasOwn(availableStatuses(customStatuses),text('progress'))?text('progress'):'',is_new:bool(defaults,'is_new',true), unlocked:bool(defaults,'unlocked',false)},
+        assets:{createSpecular:bool(assets,'createSpecular',true),createNormal:bool(assets,'createNormal',true),hideLeftArm:bool(assets,'hideLeftArm',true),hideRightArm:bool(assets,'hideRightArm',true),hideExtendedMag:bool(assets,'hideExtendedMag',true)},
         appearance:{compact:bool(appearance,'compact',false), listHeight:Number.isFinite(appearance.listHeight) && appearance.listHeight >= 40 ? Math.min(1200,Math.round(appearance.listHeight)) : 0, previewSize:typeof appearance.previewSize === 'string' && Object.hasOwn(PREVIEW_SIZES,appearance.previewSize) ? appearance.previewSize : 'medium',theme:themes.includes(appearance.theme) ? appearance.theme : 'Blockbench'},
         health:{live:bool(health,'live',true),skipLowOrder:bool(health,'skipLowOrder',true),missingHud:bool(health,'missingHud',true),missingIcon:bool(health,'missingIcon',true),missingMaps:bool(health,'missingMaps',true),collections:bool(health,'collections',true)}};
 }
 module.exports = {SETTINGS, themes, PREVIEW_SIZES, settingsFrom};
 
 },
+"src/domain/presets.js": function(module, exports, require) {
+'use strict';
+const {generatorOptions}=require("src/domain/render-options.js");
+const {isObject}=require("src/domain/skin.js");
+const strings=value=>[...new Set((Array.isArray(value)?value:[]).filter(v=>typeof v==='string' && v.length<=2048))].slice(0,10000);
+function iconValues(value={}) {
+    if(!['west','east'].includes(value.side || 'west'))throw new Error('Choose West or East.');
+    return {...generatorOptions(value),side:value.side || 'west',saveIcon:value.saveIcon!==false,saveHud:value.saveHud!==false};
+}
+function exportValues(value={}) {
+    if(['collections','statuses','include','exclude'].some(key=>Array.isArray(value[key]) && value[key].length>10000))throw new Error('A preset can store up to 10,000 entries per rule.');
+    return {collections:strings(value.collections).map(v=>v.toLowerCase()),statuses:strings(value.statuses),allCollections:value.allCollections!==false,allStatuses:value.allStatuses!==false,
+        match:value.match==='any'?'any':'all',pack:typeof value.pack==='string'?value.pack:'',include:strings(value.include),exclude:strings(value.exclude)};
+}
+function presetLists(value={}) {
+    const normalize=(rows,kind)=>{
+        const ids=new Set(),names=new Set(),out=[];
+        for(const row of Array.isArray(rows)?rows:[])try {
+            if(!isObject(row) || typeof row.id!=='string' || !/^preset_[a-z0-9_]+$/.test(row.id) || ids.has(row.id) || typeof row.name!=='string' || !row.name.trim() || row.name.length>64 || names.has(row.name.trim().toLowerCase()))continue;
+            out.push({id:row.id,name:row.name.trim(),...(kind==='icons'?iconValues(row):exportValues(row))});ids.add(row.id);names.add(row.name.trim().toLowerCase());
+        }catch { /* Keep loading other valid presets. */ }
+        return out;
+    };
+    const icons=normalize(value.icons,'icons'),exports=normalize(value.exports,'exports');
+    return {icons,exports,defaultIcon:icons.some(p=>p.id===value.defaultIcon)?value.defaultIcon:'',defaultExport:exports.some(p=>p.id===value.defaultExport)?value.defaultExport:''};
+}
+function savedPreset(kind,values,existing=[],id=null) {
+    const name=String(values.name || '').trim();
+    if(!name || name.length>64)throw new Error('Enter a preset name from 1 to 64 characters.');
+    if(existing.some(p=>p.id!==id && p.name.toLowerCase()===name.toLowerCase()))throw new Error('A preset with that name already exists.');
+    if(id && !existing.some(p=>p.id===id))throw new Error('This preset is no longer available.');
+    return {id:id || 'preset_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10),name,...(kind==='icons'?iconValues(values):exportValues(values))};
+}
+function rowIdentity(inventory,row){return JSON.stringify([inventory.paths.path.relative(inventory.paths.pack,row.filename).replace(/\\/g,'/'),row.skin.id]);}
+function matchesExport(preset,inventory,row) {
+    const tests=[];
+    if(!preset.allCollections)tests.push(preset.collections.includes(row.collection.toLowerCase()));
+    if(!preset.allStatuses)tests.push(preset.statuses.includes(row.statusId));
+    let selected=tests.length?(preset.match==='any'?tests.some(Boolean):tests.every(Boolean)):true;
+    if(preset.pack && inventory.paths.path.relative(preset.pack,inventory.paths.pack)===''){const key=rowIdentity(inventory,row);if(preset.include.includes(key))selected=true;if(preset.exclude.includes(key))selected=false;}
+    return selected;
+}
+function captureExport(selection) {
+    const {inventory,state}=selection,selected=new Set(state.selected),value=exportValues({pack:inventory.paths.pack});
+    if(selected.size===inventory.rows.length)return value;
+    value.allCollections=false;value.allStatuses=false;value.match='any';
+    value.collections=selection.groups('collection').filter(g=>g.rows.every(row=>selected.has(row.key))).map(g=>g.key);
+    value.statuses=selection.groups('status').filter(g=>g.rows.every(row=>selected.has(row.key))).map(g=>g.key);
+    value.include=inventory.rows.filter(row=>selected.has(row.key) && !matchesExport(value,inventory,row)).map(row=>rowIdentity(inventory,row));
+    return value;
+}
+module.exports={presetLists,savedPreset,iconValues,exportValues,matchesExport,captureExport};
+
+},
+"src/domain/render-options.js": function(module, exports, require) {
+'use strict';
+function generatorOptions(value={}) {
+    const number=(key,fallback,min,max)=>{
+        const n=Number(value[key]??fallback);
+        if(!Number.isFinite(n) || n<min || n>max) throw new Error(key+' must be between '+min+' and '+max+'.');
+        return n;
+    };
+    const iconSize=number('iconSize',256,64,1024),hudHeight=number('hudHeight',128,32,512);
+    if(!Number.isInteger(iconSize) || !Number.isInteger(hudHeight)) throw new Error('Image sizes must be whole numbers.');
+    return {iconSize,hudHeight,angle:number('angle',45,-180,180),padding:number('padding',6,0,25),
+        glow:!!value.glow,strength:number('strength',35,0,100),flip:!!value.flip};
+}
+module.exports={generatorOptions};
+
+},
 "src/version.js": function(module, exports, require) {
 'use strict';
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const PLUGIN_TITLE = 'MCPSkins Manager v' + VERSION;
 module.exports = {VERSION, PLUGIN_TITLE};
 
@@ -2389,6 +2577,7 @@ module.exports={iconRaster};
 },
 "src/assets/icon-generator.js": function(module, exports, require) {
 'use strict';
+const {generatorOptions}=require("src/domain/render-options.js");
 const {assetSelection}=require("src/assets/preparation.js");
 const {pngSize,writeBundle}=require("src/assets/animation.js");
 const {assertNoSymbolicLinks,isFile,readJSON}=require("src/storage/files.js");
@@ -2406,17 +2595,6 @@ function fitImage(width,height,canvasWidth,canvasHeight,padding) {
     const scale=Math.min((canvasWidth-2*padding)/width,(canvasHeight-2*padding)/height);
     if(!Number.isFinite(scale) || scale<=0) throw new Error('Padding leaves no room for the image.');
     return {x:(canvasWidth-width*scale)/2,y:(canvasHeight-height*scale)/2,width:width*scale,height:height*scale};
-}
-function generatorOptions(value={}) {
-    const number=(key,fallback,min,max)=>{
-        const n=Number(value[key]??fallback);
-        if(!Number.isFinite(n) || n<min || n>max) throw new Error(key+' must be between '+min+' and '+max+'.');
-        return n;
-    };
-    const iconSize=number('iconSize',256,64,1024),hudHeight=number('hudHeight',128,32,512);
-    if(!Number.isInteger(iconSize) || !Number.isInteger(hudHeight)) throw new Error('Image sizes must be whole numbers.');
-    return {iconSize,hudHeight,angle:number('angle',45,-180,180),padding:number('padding',6,0,25),
-        glow:!!value.glow,strength:number('strength',35,0,100),flip:!!value.flip};
 }
 function imagePlan(fs,paths,draft,images) {
     const {folder,id}=assetSelection(paths,draft),entries=[];
@@ -2991,10 +3169,11 @@ module.exports={renderSkin,touchesCaptureEdge};
 },
 "src/ui/icon-generator.js": function(module, exports, require) {
 'use strict';
-function iconGeneratorComponent(state,actions) {
-    return {data(){return {g:state};},methods:{edit(key,event){actions.edit(key,event.target.type==='checkbox'?event.target.checked:event.target.value);},refresh(){actions.refresh();},save(){actions.save();}},
+function iconGeneratorComponent(state,actions,preferences=null) {
+    return {data(){return {g:state,preferences};},computed:{presets(){return this.preferences?.settings.presets.icons || [];}},methods:{edit(key,event){actions.edit(key,event.target.type==='checkbox'?event.target.checked:event.target.value);},refresh(){actions.refresh();},save(){actions.save();},preset(event){actions.preset?.(event.target.value);},savePreset(){actions.savePreset?.();}},
         template:`<section class="mcpskins-image-generator">
             <p>Render the skin's current pose and texture frame. Painting in the open model is included.</p>
+            <div class="mcpskins-preset-toolbar"><label>Preset<select :value="g.preset || ''" :disabled="g.busy" @change="preset"><option value="">Built-in / Custom</option><option v-for="preset in presets" :key="preset.id" :value="preset.id">{{preset.name}}</option></select></label><button type="button" :disabled="g.busy" @click="savePreset">Save as Preset</button></div>
             <div class="mcpskins-generator-controls">
                 <label>View<select :value="g.side" @change="edit('side',$event)" :disabled="g.busy"><option value="west">West</option><option value="east">East</option></select></label>
                 <label>Icon size<select :value="g.iconSize" @change="edit('iconSize',$event)"><option v-for="n in [128,256,512,1024]" :value="n">{{n}} × {{n}}</option></select></label>
@@ -3484,7 +3663,7 @@ function exportInventory(fs,paths,metadata={},customStatuses=[]) {
             });
         } catch(error){errors.push(name+': '+error.message);}
     }
-    return {files,registries,rows,errors};
+    return {files,registries,rows,errors,paths};
 }
 function exportFilename(title,author,version) {
     const part=value=>String(value||'').trim().replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/g,'');
@@ -3590,21 +3769,24 @@ module.exports={ExportSelection};
 },
 "src/ui/export.js": function(module, exports, require) {
 'use strict';
-function exportComponent(selection,exportPack) {
+function exportComponent(selection,exportPack,preferences=null,actions={}) {
     return {
-        data() {return {e:selection.state,inventory:selection.inventory};},
+        data() {return {e:selection.state,inventory:selection.inventory,preferences};},
         computed:{
+            presets(){return this.preferences?.settings.presets.exports || [];},
             collections(){return selection.groups('collection');},statuses(){return selection.groups('status');},
             rows(){const term=this.e.search.trim().toLowerCase();return this.inventory.rows.filter(row=>(row.skin.name+' '+row.skin.id+' '+row.collection+' '+row.weapon).toLowerCase().includes(term));}
         },
         methods:{
             checked(rows){return rows.length>0 && rows.every(row=>this.e.selected.includes(row.key));},
             mixed(rows){return rows.some(row=>this.e.selected.includes(row.key)) && !this.checked(rows);},
-            toggleGroup(rows,event){selection.toggle(rows,event.target.checked);},all(value){selection.all(value);},
+            toggleGroup(rows,event){this.e.preset='';selection.toggle(rows,event.target.checked);},all(value){this.e.preset='';selection.all(value);},
+            preset(event){actions.preset?.(event.target.value);},savePreset(){actions.savePreset?.();},
             version(event){selection.version(event.target.value);},exportPack(full){return exportPack(full);}
         },
         template:`<section class="mcpskins-export">
             <p>Exports saved files. Save painted textures and models in Blockbench before exporting.</p>
+            <div class="mcpskins-preset-toolbar"><label>Preset<select :value="e.preset || ''" :disabled="e.busy" @change="preset"><option value="">All skins / Custom</option><option v-for="preset in presets" :key="preset.id" :value="preset.id">{{preset.name}}</option></select></label><button type="button" :disabled="e.busy" @click="savePreset">Save Selection as Preset</button></div>
             <div class="mcpskins-export-name"><label>Pack version<input :value="e.version" @input="version" :disabled="e.busy" placeholder="1.0.0"></label><label>ZIP filename<input v-model="e.filename" :disabled="e.busy" spellcheck="false"></label></div>
             <p v-if="inventory.errors.length" class="mcpskins-health-warning">Some skin registries could not be read. Fix them before Export Pack. Export Full can still back up the pack.</p>
             <div class="mcpskins-export-toolbar"><strong>{{e.selected.length}} of {{inventory.rows.length}} skins selected</strong><button type="button" :disabled="e.busy" @click="all(true)">Select All</button><button type="button" :disabled="e.busy" @click="all(false)">Select None</button></div>
@@ -4615,33 +4797,37 @@ module.exports = {collectionComponent};
 const {themes} = require("src/domain/preferences.js");
 const {sortedRarities} = require("src/domain/rarities.js");
 const {helpComponent} = require("src/ui/help.js");
-function settingsComponent(state, change, open, reset, close) {
+const {sortedStatuses}=require("src/domain/status.js");
+function settingsComponent(state, change, open, reset, close, statuses={},presets={}) {
     return {
         components:{'help-links':helpComponent(open,undefined,false)},
-        data() { return {s:state,tab:'general',themes}; },
+        data() { return {s:state,tab:'general',themes,removingStatus:null}; },
         computed:{
+            customStatuses(){return sortedStatuses(this.s.settings.customStatuses).filter(status=>status.id?.startsWith('custom_'));},
+            progressStatuses(){return sortedStatuses(this.s.settings.customStatuses);},
             rarities() { const values=sortedRarities(this.s.rarities); const current=this.s.settings.defaults.rarity;
                 return values.some(row=>row.id===current) ? values : [...values,{id:current,name:current+' (not in this pack)'}]; }
         },
-        methods:{edit(section,key,event) { change(section,key,event.target.type==='checkbox' ? event.target.checked : event.target.value); }, reset() { return reset(); }, close() { return close(); }},
+        methods:{edit(section,key,event) { change(section,key,event.target.type==='checkbox' ? event.target.checked : event.target.value); }, reset() { return reset(); }, close() { return close(); },
+            editStatus(id){return statuses.edit?.(id);},newStatus(){return statuses.create?.();},
+            editPreset(kind,id=null){return presets.edit?.(kind,id);},removePreset(kind,id){return presets.remove?.(kind,id);},defaultPreset(kind,event){return presets.default?.(kind,event.target.value);},
+            async removeStatus(id){if(this.removingStatus)return;this.removingStatus=id;try{return await statuses.remove?.(id);}finally{this.removingStatus=null;}}},
         template:`<section class="mcpskins-settings">
             <div class="mcpskins-settings-layout">
                 <nav class="mcpskins-settings-tabs" role="tablist" aria-label="Settings sections" aria-orientation="vertical">
-                    <button v-for="item in [{id:'general',label:'General'},{id:'appearance',label:'Appearance'},{id:'debug',label:'Debug'}]" :key="item.id" :id="'mcpskins-settings-tab-'+item.id" type="button" role="tab" :aria-selected="tab===item.id" :aria-controls="'mcpskins-settings-panel-'+item.id" :class="{selected:tab===item.id}" @click="tab=item.id">{{item.label}}</button>
+                    <button v-for="item in [{id:'general',label:'General'},{id:'appearance',label:'Appearance'},{id:'presets',label:'Presets'},{id:'debug',label:'Debug'}]" :key="item.id" :id="'mcpskins-settings-tab-'+item.id" type="button" role="tab" :aria-selected="tab===item.id" :aria-controls="'mcpskins-settings-panel-'+item.id" :class="{selected:tab===item.id}" @click="tab=item.id">{{item.label}}</button>
                 </nav>
                 <div class="mcpskins-settings-content">
                     <section v-show="tab==='general'" id="mcpskins-settings-panel-general" role="tabpanel" aria-labelledby="mcpskins-settings-tab-general">
-                        <details class="mcpskins-settings-defaults"><summary>Defaults</summary><p>Applied to new skin entries. Existing skins and unsaved edits are kept as they are.</p>
-                        <label>Rarity<select :value="s.settings.defaults.rarity" @change="edit('defaults','rarity',$event)"><option v-for="row in rarities" :key="row.id" :value="row.id">{{row.name}}</option></select><small>If this tier is unavailable in a pack, new skins use Common.</small></label>
-                        <label>Collection<input :value="s.settings.defaults.collection" @input="edit('defaults','collection',$event)" placeholder="(Optional)"></label>
-                        <label>Skin author<input :value="s.settings.defaults.author" @input="edit('defaults','author',$event)" placeholder="(Optional)"></label>
-                        <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.defaults.is_new" @change="edit('defaults','is_new',$event)">Mark as new</label>
-                        <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.defaults.unlocked" @change="edit('defaults','unlocked',$event)">Unlocked by Default</label>
-                        </details>
+                        <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.general.updateNotifications" @change="edit('general','updateNotifications',$event)">Update notifications</label><p>Check GitHub for new versions when Blockbench starts.</p>
+
                         <section class="mcpskins-settings-assets"><h3>Assets</h3>
                             <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.assets.createSpecular" @change="edit('assets','createSpecular',$event)">Create specular map (_s)</label>
                             <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.assets.createNormal" @change="edit('assets','createNormal',$event)">Create normal map (_n)</label>
                             <p>Controls automatic map copies from source assets. Existing skin maps are kept and imported.</p>
+                            <h3>Default hidden parts</h3><label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.assets.hideLeftArm" @change="edit('assets','hideLeftArm',$event)">Left arm</label>
+                            <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.assets.hideRightArm" @change="edit('assets','hideRightArm',$event)">Right arm</label>
+                            <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.assets.hideExtendedMag" @change="edit('assets','hideExtendedMag',$event)">Extended magazines</label><p>Applied once when a model is opened. Your visibility changes in open projects are kept.</p>
                         </section>
                     </section>
                     <section v-show="tab==='appearance'" id="mcpskins-settings-panel-appearance" role="tabpanel" aria-labelledby="mcpskins-settings-tab-appearance">
@@ -4649,6 +4835,30 @@ function settingsComponent(state, change, open, reset, close) {
                         <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.appearance.compact" @change="edit('appearance','compact',$event)">Compact mode</label><p>Smaller rows in the skin list.</p>
                         <label>Texture preview size<select :value="s.settings.appearance.previewSize" @change="edit('appearance','previewSize',$event)"><option value="small">Small</option><option value="medium">Medium</option><option value="large">Large</option></select></label>
                         <label>Panel theme<select :value="s.theme" @change="edit('appearance','theme',$event)"><option v-for="theme in themes" :key="theme" :value="theme">{{theme}}</option></select></label>
+                    </section>
+                    <section v-show="tab==='presets'" id="mcpskins-settings-panel-presets" role="tabpanel" aria-labelledby="mcpskins-settings-tab-presets">
+                        <details class="mcpskins-settings-defaults"><summary>Skin Defaults</summary><p>Applied to new skin entries. Existing skins and unsaved edits are kept as they are.</p>
+                        <label>Rarity<select :value="s.settings.defaults.rarity" @change="edit('defaults','rarity',$event)"><option v-for="row in rarities" :key="row.id" :value="row.id">{{row.name}}</option></select><small>If this tier is unavailable in a pack, new skins use Common.</small></label>
+                        <label>Collection<input :value="s.settings.defaults.collection" @input="edit('defaults','collection',$event)" placeholder="(Optional)"></label>
+                        <label>Skin author<input :value="s.settings.defaults.author" @input="edit('defaults','author',$event)" placeholder="(Optional)"></label>
+                        <label>Progress status<select :value="s.settings.defaults.progress" @change="edit('defaults','progress',$event)"><option v-for="status in progressStatuses" :key="String(status.id)" :value="status.id || ''">{{status.label}}</option></select></label>
+                        <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.defaults.is_new" @change="edit('defaults','is_new',$event)">Mark as new</label>
+                        <label class="mcpskins-settings-check"><input type="checkbox" :checked="s.settings.defaults.unlocked" @change="edit('defaults','unlocked',$event)">Unlocked by Default</label>
+                        </details>
+                        <details class="mcpskins-settings-defaults mcpskins-preset-section"><summary>Custom Statuses</summary><p>Edit names, flag colors, and sort order. Custom statuses are shared across packs.</p>
+                        <div class="mcpskins-status-presets" v-if="customStatuses.length">
+                            <div v-for="status in customStatuses" :key="status.id" class="mcpskins-status-preset">
+                                <span class="mcpskins-status-preset-name"><i class="material-icons" :style="{color:status.color}" aria-hidden="true">flag</i><span>{{status.label}}<small>Sort order: {{status.order}}</small></span></span>
+                                <div class="mcpskins-status-preset-actions"><button type="button" :disabled="!!removingStatus" @click="editStatus(status.id)" :aria-label="'Edit '+status.label">Edit</button><button type="button" :disabled="!!removingStatus" @click="removeStatus(status.id)" :aria-label="'Remove '+status.label">Remove</button></div>
+                            </div>
+                        </div><p v-else>No custom statuses yet.</p>
+                        <button type="button" @click="newStatus" :disabled="!!removingStatus">New Custom Status</button>
+                        </details>
+                        <details v-for="group in [{key:'icons',title:'Icon / HUD Presets',defaultKey:'defaultIcon'},{key:'exports',title:'Export Presets',defaultKey:'defaultExport'}]" :key="group.key" class="mcpskins-settings-defaults mcpskins-preset-section">
+                            <summary>{{group.title}}</summary><label>Default preset<select :value="s.settings.presets[group.defaultKey]" @change="defaultPreset(group.key,$event)"><option value="">{{group.key==='icons'?'Built-in defaults':'All skins'}}</option><option v-for="preset in s.settings.presets[group.key]" :key="preset.id" :value="preset.id">{{preset.name}}</option></select></label>
+                            <div class="mcpskins-status-presets"><div v-for="preset in s.settings.presets[group.key]" :key="preset.id" class="mcpskins-status-preset"><span>{{preset.name}}</span><div class="mcpskins-status-preset-actions"><button type="button" @click="editPreset(group.key,preset.id)">Edit</button><button type="button" @click="removePreset(group.key,preset.id)">Remove</button></div></div></div>
+                            <button type="button" @click="editPreset(group.key)">New Preset</button>
+                        </details>
                     </section>
                     <section v-show="tab==='debug'" id="mcpskins-settings-panel-debug" role="tabpanel" aria-labelledby="mcpskins-settings-tab-debug">
                         <h3>Health Check</h3>
@@ -4707,6 +4917,35 @@ module.exports = {
 };
 
 },
+"src/ui/preset-editor.js": function(module, exports, require) {
+'use strict';
+function presetEditor(state,kind,statuses) {
+    return {data(){return {p:state,kind,statuses};},template:`<section class="mcpskins-preset-editor">
+        <label>Preset name<input v-model="p.name" maxlength="64" placeholder="Preset name"></label>
+        <template v-if="kind==='icons'"><div class="mcpskins-generator-controls">
+            <label>View<select v-model="p.side"><option value="west">West</option><option value="east">East</option></select></label>
+            <label>Icon size<select v-model="p.iconSize"><option v-for="n in [128,256,512,1024]" :value="n">{{n}} × {{n}}</option></select></label>
+            <label>HUD size<select v-model="p.hudHeight"><option v-for="n in [64,128,256]" :value="n">{{n*3}} × {{n}}</option></select></label>
+            <label>Icon rotation<input type="number" min="-180" max="180" v-model="p.angle"></label>
+            <label>Padding (%)<input type="number" min="0" max="25" v-model="p.padding"></label>
+            <label>Glow strength (%)<input type="number" min="0" max="100" v-model="p.strength"></label>
+        </div><label class="mcpskins-preset-check"><input type="checkbox" v-model="p.flip">Flip horizontally</label><label class="mcpskins-preset-check"><input type="checkbox" v-model="p.glow">Rarity glow</label>
+        <label class="mcpskins-preset-check"><input type="checkbox" v-model="p.saveIcon">Save icon</label><label class="mcpskins-preset-check"><input type="checkbox" v-model="p.saveHud">Save HUD</label></template>
+        <template v-else>
+            <label class="mcpskins-preset-check"><input type="checkbox" v-model="p.allCollections">All collections</label>
+            <label v-if="!p.allCollections">Collections<textarea v-model="p.collectionsText" rows="4" placeholder="One collection name per line"></textarea><small>Use (No collection) for skins without a collection.</small></label>
+            <label class="mcpskins-preset-check"><input type="checkbox" v-model="p.allStatuses">All statuses</label>
+            <div v-if="!p.allStatuses"><label v-for="status in statuses" :key="String(status.id)" class="mcpskins-preset-check"><input type="checkbox" v-model="p.statuses" :value="status.id || ''">{{status.label}}</label></div>
+            <label>Match<select v-model="p.match"><option value="all">Both collection and status rules</option><option value="any">Either collection or status rule</option></select></label>
+            <p>Rules are checked against saved skins each time the preset is applied. Export Full always includes the entire pack.</p>
+            <p v-if="p.include.length || p.exclude.length">{{p.include.length+p.exclude.length}} individual skin selections are saved for the originating pack.</p>
+            <label v-if="p.include.length || p.exclude.length" class="mcpskins-preset-check"><input type="checkbox" v-model="p.clearIndividuals">Clear individual skin selections</label>
+        </template><p v-if="p.error" class="mcpskins-health-error" role="alert">{{p.error}}</p>
+    </section>`};
+}
+module.exports={presetEditor};
+
+},
 "src/storage/settings.js": function(module, exports, require) {
 'use strict';
 const {validComponent} = require("src/domain/skin.js");
@@ -4729,6 +4968,44 @@ function savePackSettings(fs, path, root, folder, namespace) {
 }
 
 module.exports = {loadPackSettings, savePackSettings};
+
+},
+"src/storage/pack-browser.js": function(module, exports, require) {
+'use strict';
+const {validComponent}=require("src/domain/skin.js");
+const {isDirectory,isFile,readJSON}=require("src/storage/files.js");
+
+function packNamespaces(fs,path,directory) {
+    const data=path.join(directory,'data');
+    if(!isDirectory(fs,data))return [];
+    const names=fs.readdirSync(data,{withFileTypes:true}).filter(entry=>entry.isDirectory() && !entry.isSymbolicLink() && validComponent(entry.name)).map(entry=>entry.name).sort((a,b)=>a.localeCompare(b));
+    const skins=names.filter(name=>isDirectory(fs,path.join(data,name,'skins')));
+    return skins.length?skins:names;
+}
+function detectedNamespace(fs,path,directory,preferred='') {
+    const names=packNamespaces(fs,path,directory);
+    if(names.includes(preferred))return preferred;
+    const folder=path.basename(directory).toLowerCase();
+    return names.find(name=>name===folder) || names[0] || (validComponent(preferred)?preferred:folder.replace(/[^a-z0-9_.-]/g,'_'));
+}
+function scanPacks(fs,path,root) {
+    if(!isDirectory(fs,root))throw new Error('The selected mcpskins directory does not exist.');
+    const packs=[];
+    for(const entry of fs.readdirSync(root,{withFileTypes:true})) {
+        if(!entry.isDirectory() || entry.isSymbolicLink() || !validComponent(entry.name) || entry.name.startsWith('.') || entry.name.toLowerCase()==='packed')continue;
+        const directory=path.join(root,entry.name),metadataFile=path.join(directory,'mcpskins_manager.json');
+        if(!isDirectory(fs,path.join(directory,'data')) && !isDirectory(fs,path.join(directory,'assets')) && !isFile(fs,metadataFile))continue;
+        let metadata={},warning='';
+        if(isFile(fs,metadataFile))try {metadata=readJSON(fs,metadataFile) || {};}catch(error){warning=error.message;}
+        const namespaces=packNamespaces(fs,path,directory);
+        for(const namespace of namespaces.length?namespaces:[detectedNamespace(fs,path,directory)]) {
+            packs.push({key:directory+'\0'+namespace,directory,folder:entry.name,namespace,title:typeof metadata.title==='string' && metadata.title.trim()?metadata.title:entry.name,
+                author:typeof metadata.author==='string'?metadata.author:'',multiple:namespaces.length>1,warning});
+        }
+    }
+    return packs.sort((a,b)=>a.title.localeCompare(b.title) || a.folder.localeCompare(b.folder) || a.namespace.localeCompare(b.namespace));
+}
+module.exports={packNamespaces,detectedNamespace,scanPacks};
 
 },
 "src/storage/new-pack.js": function(module, exports, require) {
@@ -5210,6 +5487,8 @@ module.exports = {gunPackDialog, sourceDialog, itemCounts, scanSummary};
 "src/ui/dialogs.js": function(module, exports, require) {
 'use strict';
 const {validateNamePrefix} = require("src/domain/skin.js");
+const {packSelectionComponent}=require("src/ui/pack-selector.js");
+const {fieldHelp,helpMarker}=require("src/ui/field-help.js");
 
 function message(title, text) {
     Blockbench.showMessageBox({title, message: text, icon: 'info', buttons: ['OK']});
@@ -5222,75 +5501,83 @@ function confirmUnsaved(options = {}) {
     }, result => resolve(result === 0 ? 'save' : result === 1 ? 'discard' : 'cancel')));
 }
 
-function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {}, createPack = null) {
-    let applying = false;
-    const submit = (values, connection) => {
-        if (applying) return;
-        applying = true;
-        return Promise.resolve(apply(values, connection)).then(ok => { if (ok) dialog.hide(); return ok; })
-            .catch(error => message('Pack not applied', error.message)).finally(() => { applying = false; });
+function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {}, createPack = null, scanRoot = () => ({packs:[]})) {
+    let applying=false,connection=null,currentAuthor='';
+    const state={root:initial.root || '',packs:[],selectedKey:'',author:'',error:'',warning:'',entries:recents};
+    const report=error=>{state.error=error.message;message('Could not connect',error.message);};
+    const submit=(values,selectedConnection)=>{
+        if(applying)return;
+        applying=true;
+        let result;
+        try {result=apply(values,selectedConnection);}catch(error){report(error);applying=false;return Promise.resolve(false);}
+        return Promise.resolve(result).then(ok=>{if(ok)dialog.hide();return ok;})
+            .catch(error=>{report(error);return false;}).finally(()=>{applying=false;});
     };
-    const dialog = new Dialog('mcpskins_pack', {
-        title: 'MCPSkins Pack', width: 780,
-        buttons: createPack ? ['New Pack', 'Confirm', 'Cancel'] : ['Confirm', 'Cancel'],
-        confirmIndex: createPack ? 1 : 0, cancelIndex: createPack ? 2 : 1,
+    const choose=pack=>{
+        connection=null;state.selectedKey='';state.author='';currentAuthor='';state.error='';state.warning='';
+        if(!pack)return;
+        try {
+            connection=readPack(pack.directory,pack.namespace);
+            state.selectedKey=pack.key;state.author=connection.author || '';currentAuthor=state.author;
+            state.warning=pack.warning || connection.warning || '';
+        }catch(error){report(error);}
+    };
+    const scan=(root,directory='',namespace='')=>{
+        state.root=root;state.packs=[];choose(null);
+        if(!root)return;
+        try {
+            const result=scanRoot(root);state.root=result.root || root;state.packs=result.packs;
+            const preferred=state.packs.find(pack=>pack.directory===directory && (!namespace || pack.namespace===namespace))
+                || state.packs.find(pack=>pack.folder===result.settings?.pack_folder && pack.namespace===result.settings?.pack_namespace) || state.packs[0];
+            choose(preferred);
+        }catch(error){report(error);}
+    };
+    const recent=entry=>{
+        try {
+            const selected=readPack(entry.directory,entry.namespace);
+            dialog.setFormValues({mcpskins_directory:selected.root});
+            scan(selected.root,entry.directory,selected.settings.pack_namespace);
+            return submit({pack_directory:entry.directory,pack_namespace:selected.settings.pack_namespace},selected);
+        }catch(error){report(error);return Promise.resolve(false);}
+    };
+    const create=()=>{if(createPack && state.root)return createPack(submit,state.root);};
+    const author=value=>{
+        const pack=state.packs.find(pack=>pack.key===state.selectedKey);
+        if(!pack || applying)return;
+        state.author=value;if(value===currentAuthor)return;
+        try {
+            const saved=saveAuthor(pack.directory,value,connection);currentAuthor=value;state.error='';
+            for(const entry of [...recents,...state.packs])if(entry.directory===pack.directory)entry.author=saved;
+            if(connection)connection.author=saved;
+        }catch(error){report(error);}
+    };
+    const dialog=new Dialog('mcpskins_pack',{
+        title:'Select Pack',width:780,buttons:['Confirm','Cancel'],confirmIndex:0,cancelIndex:1,
+        part_order:['form','component','lines'],form:{mcpskins_directory:{label:'MCPSkins Directory',type:'folder',value:state.root}},
         onBuild(object) {
-            if (createPack) object.querySelector('.button_bar > button')?.classList.add('mcpskins-new-pack');
+            const label=object.querySelector('label[for="mcpskins_directory"]');
+            if(label && !label.querySelector('.mcpskins-field-help'))label.append(helpMarker(object.ownerDocument,'MCPSkins Directory'));
         },
-        onButton(index) {
-            if (createPack && index === 0) { createPack(submit); return false; }
-        },
-        part_order: ['form', 'component', 'lines'],
-        component: recentPacksComponent(recents, entry => {
-            currentDirectory = entry.directory;
-            currentAuthor = entry.author || '';
-            connection = null;
-            dialog.setFormValues({pack_directory: entry.directory, pack_namespace: entry.namespace, pack_author: currentAuthor});
-            return submit({pack_directory: entry.directory, pack_namespace: entry.namespace}, null);
-        }),
-        form: {
-            pack_directory: {label: 'Pack Directory', type: 'folder', value: initial.directory},
-            pack_namespace: {label: 'Pack Namespace', type: 'text', value: initial.namespace},
-            pack_author: {label: 'Author', type: 'text', value: initial.author || '', description: 'Saved automatically inside the selected pack.'}
-        },
-        onFormChange(values) {
-            if (!values.pack_directory) return;
-            if (values.pack_directory !== currentDirectory) {
-                currentDirectory = values.pack_directory;
-                try {
-                    connection = readPack(currentDirectory);
-                    currentAuthor = connection.author || '';
-                    dialog.setFormValues({pack_namespace: connection.settings.pack_namespace, pack_author: currentAuthor});
-                    if (connection.warning) message('Pack settings', connection.warning + '\nUsing the example namespace default.');
-                } catch (error) { connection = null; message('Could not connect', error.message); }
-                return;
-            }
-            if (typeof values.pack_author !== 'string' || values.pack_author === currentAuthor) return;
-            currentAuthor = values.pack_author;
-            try {
-                const author = saveAuthor(currentDirectory, currentAuthor, connection);
-                for (const entry of recents) if (entry.directory === currentDirectory) entry.author = author;
-            } catch (error) { message('Author not saved', error.message); }
-        },
-        onConfirm(values) {
-            // Returning false keeps the dialog open while the controller resolves dirty edits.
-            submit(values, connection);
+        component:packSelectionComponent(state,{choose,recent,create,author},recentPacksComponent(recents,recent)),
+        onFormChange(values){if(values.mcpskins_directory!==state.root)scan(values.mcpskins_directory || '');},
+        onConfirm(){
+            const pack=state.packs.find(pack=>pack.key===state.selectedKey);
+            if(pack)submit({pack_directory:pack.directory,pack_namespace:pack.namespace},connection);
+            else report(new Error('Choose a pack from the list, or create a new pack.'));
             return false;
         }
     });
-    let currentDirectory = initial.directory;
-    let currentAuthor = initial.author || '';
-    let connection = null;
-    dialog.show();
-    return dialog;
+    if(state.root)scan(state.root,initial.directory,initial.namespace);
+    dialog.show();return dialog;
 }
 
 function recentPacksComponent(entries, select) {
     return {
+        components:{'field-help':fieldHelp},
         data() { return {entries}; },
         methods: {select(entry) { return select(entry); }},
         template: `<section class="mcpskins-recent-packs">
-            <h3>Recent Packs</h3>
+            <h3>Recent Packs <field-help name="Recent Packs"></field-help></h3>
             <div v-if="entries.length" class="mcpskins-recent-scroll"><table>
                 <thead><tr><th>Name</th><th>Author</th><th>Path</th></tr></thead>
                 <tbody><tr v-for="entry in entries" :key="entry.directory" tabindex="0" @click="select(entry)" @keydown.enter.prevent="select(entry)" @keydown.space.prevent="select(entry)" :title="'Open ' + entry.directory">
@@ -5307,8 +5594,13 @@ function newPackDialog(root, create, cancel = () => {}) {
     const dialog = new Dialog('mcpskins_new_pack', {
         title: 'New MCPSkins Pack', width: 640,
         confirm_text: 'Create Pack',
+        onBuild(object) {
+            for(const [id,name] of [['pack_folder','Folder Name'],['pack_namespace','Namespace'],['pack_title','Pack Name'],['pack_author','New pack author']]) {
+                const label=object.querySelector('label[for="'+id+'"]');
+                if(label && !label.querySelector('.mcpskins-field-help'))label.append(helpMarker(object.ownerDocument,name));
+            }
+        },
         form: {
-            parent_directory: {label: 'Parent Directory', type: 'folder', value: root || '', description: 'Choose your mcpskins directory. The new pack folder will be created inside it.'},
             pack_folder: {label: 'Folder Name', type: 'text', value: '', placeholder: 'my_pack'},
             pack_namespace: {label: 'Namespace', type: 'text', value: 'my_pack'},
             pack_title: {label: 'Pack Name', type: 'text', value: 'Pack Name'},
@@ -5318,7 +5610,7 @@ function newPackDialog(root, create, cancel = () => {}) {
         onConfirm(values) {
             if (applying) return false;
             applying = true;
-            Promise.resolve().then(() => create(values)).then(ok => { if (ok) dialog.hide(); })
+            Promise.resolve().then(() => create({...values,parent_directory:root})).then(ok => { if (ok) dialog.hide(); })
                 .catch(error => message('Pack not created', error.message)).finally(() => { applying = false; });
             return false;
         }
@@ -5360,6 +5652,104 @@ function namePrefixDialog(weapon, accept, cancel) {
 }
 
 module.exports = {recentPacksComponent, message, confirmUnsaved, packDialog, newPackDialog, colorDialog, namePrefixDialog};
+
+},
+"src/ui/pack-selector.js": function(module, exports, require) {
+'use strict';
+const {fieldHelp}=require("src/ui/field-help.js");
+const packSelector={
+    components:{'field-help':fieldHelp},
+    props:{packs:{type:Array,default:()=>[]},value:{type:String,default:''},canCreate:{type:Boolean,default:false}},
+    data(){return {open:false};},
+    computed:{selected(){return this.packs.find(pack=>pack.key===this.value);}},
+    methods:{
+        choose(pack){this.open=false;this.$refs.trigger.focus();this.$emit('input',pack);},
+        create(){this.open=false;this.$refs.trigger.focus();this.$emit('create');},
+        blur(event){if(!this.$el.contains(event.relatedTarget))this.open=false;},
+        keydown(event){
+            if(event.key==='Escape' && this.open){event.preventDefault();event.stopPropagation();this.open=false;this.$refs.trigger.focus();return;}
+            if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;
+            event.preventDefault();event.stopPropagation();this.open=true;
+            this.$nextTick(()=>{const items=[...this.$el.querySelectorAll('[data-pack-item]')],index=items.indexOf(event.target);
+                const next=event.key==='Home'?0:event.key==='End'?items.length-1:event.key==='ArrowDown'?(index+1)%items.length:index<0?items.length-1:(index-1+items.length)%items.length;
+                items[next]?.focus();});
+        }
+    },
+    template:`<div class="mcpskins-pack-selector" @focusout="blur" @keydown="keydown">
+        <button ref="trigger" type="button" class="mcpskins-pack-trigger" :aria-expanded="open?'true':'false'" aria-haspopup="listbox" @click="open=!open"><span>{{selected ? selected.title : 'Choose a pack'}}<small v-if="selected">{{selected.folder}}{{selected.multiple ? ' / '+selected.namespace : ''}}</small></span><span aria-hidden="true">▾</span></button>
+        <div v-if="open" class="mcpskins-pack-menu"><div role="listbox" aria-label="Packs" class="mcpskins-pack-options">
+            <button v-for="pack in packs" :key="pack.key" type="button" data-pack-item role="option" :aria-selected="pack.key===value?'true':'false'" @click="choose(pack)"><span>{{pack.title}}<small>{{pack.folder}}{{pack.multiple ? ' / '+pack.namespace : ''}}</small></span></button>
+            <p v-if="!packs.length" class="mcpskins-muted">No packs found in this directory.</p>
+        </div><button v-if="canCreate" type="button" data-pack-item class="mcpskins-new-pack" @click="create">+ New Pack <field-help name="New Pack"></field-help></button></div>
+    </div>`
+};
+function packSelectionComponent(state,actions,recentComponent) {
+    return {components:{'pack-selector':packSelector,'recent-packs':recentComponent,'field-help':fieldHelp},data(){return {s:state,entries:state.entries};},
+        methods:{choose(pack){return actions.choose(pack);},select(entry){return actions.recent(entry);},createPack(){return actions.create();},author(event){return actions.author(event.target.value);}},
+        template:`<section class="mcpskins-pack-selection"><label class="mcpskins-pack-label">Pack <field-help name="Pack"></field-help></label><pack-selector :packs="s.packs" :value="s.selectedKey" :can-create="!!s.root" @input="choose" @create="createPack"></pack-selector>
+            <p v-if="s.error" class="mcpskins-health-error" role="alert">{{s.error}}</p><p v-if="s.warning" class="mcpskins-muted">{{s.warning}}</p>
+            <label class="mcpskins-pack-label" for="mcpskins-pack-author">Author <field-help name="Author"></field-help></label><input id="mcpskins-pack-author" type="text" :value="s.author" :disabled="!s.selectedKey" placeholder="(Optional)" @input="author">
+            <recent-packs></recent-packs></section>`};
+}
+module.exports={packSelector,packSelectionComponent};
+
+},
+"src/ui/field-help.js": function(module, exports, require) {
+'use strict';
+
+const HELP_TEXT = {
+    "MCPSkins Directory": "Your mcpskins folder. Usually found in (.minecraft/mcpskins) Packs inside this folder appear in the pack selector.",
+    "Pack": "Select the pack you want to manage or create a new pack.",
+    "Author": "The creator or team behind this pack. Separate from individual skin authors.",
+    "New Pack": "Create a new pack inside the mcpskins directory.",
+    "Recent Packs": "Previously opened packs. Click an entry to open it.",
+    "Folder Name": "The folder created for your pack inside the mcpskins directory. Use a unique name.",
+    "Namespace": "The unique identifier used for this pack’s data files. No spaces or capital letters.",
+    "Pack Name": "The display name shown in the manager and recent packs list.",
+    "New pack author": "The creator or team behind this pack. Separate from individual skin authors. Optional.",
+    "Weapon type": "The type of item this skin is for.",
+    "Weapon ID": "The weapon\u2019s namespace ID, such as tacz:glock_17. Custom pack IDs are also supported.",
+    "Skin ID": "A unique ID for this skin. Use lowercase letters, numbers, and underscores. Leave blank on a new skin to generate one.",
+    "Skin name": "The skin\u2019s display name. The weapon prefix is added automatically.",
+    "Override name prefix": "Use a custom weapon name before the skin name.",
+    "Name prefix": "The text before the separator, such as \u201cGlock-17\u201d in \u201cGlock-17 | Candy Apple\u201d.",
+    "Collection": "The collection this skin belongs to.",
+    "Subtitle": "An optional short flavor line shown beneath the skin\u2019s name.",
+    "Skin author": "The creator of this skin. Leave blank to use the registry file\u2019s author, if one is set.",
+    "Rarity": "The skin\u2019s rarity tier, from Common to Legendary. Automatically scans this pack for custom rarities.",
+    "Label color": "Color used for the skin\u2019s name. Defaults to its assigned rarity color.",
+    "Reset color": "Restore the default color for the selected rarity.",
+    "Description": "A description of the skin shown in game.",
+    "Mark as new": "Show a NEW badge on this skin.",
+    "Limited Edition": "Show a LIMITED badge on this skin.",
+    "Locked text": "Optional text shown while this skin is locked.",
+    "Unlocked by Default": "Make this skin available without requiring an unlock.",
+    "Override Fusion Weight": "Set a custom fusion weight instead of using the default.",
+    "Fusion weight": "The relative chance of getting this skin through fusion. Higher values make it more likely.",
+    "Variants": "Other skins in this file that belong to this skin, such as alternate colorways.",
+    "Level requirements": "Unlock variants by reaching goals while using this skin.",
+    "Unlock variant": "The variant awarded when this level\u2019s requirements are met.",
+    "Kills": "The number of general kills required for this level.",
+    "Headshots": "The number of headshot kills required for this level.",
+    "Player kills": "The number of player kills required for this level."
+};
+
+const helpText=name=>HELP_TEXT[name] || '';
+function helpMarker(document,name) {
+    const marker=document.createElement('span');
+    marker.className='mcpskins-field-help';marker.textContent='?';marker.title=helpText(name);marker.tabIndex=0;
+    marker.setAttribute('aria-label',name+': '+helpText(name));
+    marker.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();});
+    return marker;
+}
+
+const fieldHelp = {
+    props: {name: {type: String, required: true}},
+    computed: {text() { return helpText(this.name); }},
+    template: `<span class="mcpskins-field-help" :title="text" :aria-label="name + ': ' + text" tabindex="0" @click.prevent.stop>?</span>`
+};
+
+module.exports = {fieldHelp,helpText,helpMarker};
 
 },
 "src/assets/previews.js": function(module, exports, require) {
@@ -5453,10 +5843,10 @@ const {isFile} = require("src/storage/files.js");
 const {hideDefaultParts} = require("src/integration/model-visibility.js");
 
 class BlockbenchBridge {
-    constructor(path) { this.path = path; this.listeners = []; this.pending = null; this.visibilityPrepared=new WeakSet(); }
+    constructor(path,visibilityOptions=()=>({})) { this.path = path; this.listeners = []; this.pending = null; this.visibilityPrepared=new WeakSet();this.visibilityOptions=visibilityOptions; }
     prepareVisibility(project) {
         if(this.visibilityPrepared.has(project))return;
-        hideDefaultParts(project);this.visibilityPrepared.add(project);
+        hideDefaultParts(project,globalThis,this.visibilityOptions());this.visibilityPrepared.add(project);
     }
     same(a, b) { return Boolean(a && b) && this.path.resolve(a) === this.path.resolve(b); }
     bindTexture(project, files) {
@@ -5549,17 +5939,18 @@ module.exports = {BlockbenchBridge};
 "src/integration/model-visibility.js": function(module, exports, require) {
 'use strict';
 
-function defaultHiddenGroup(name) {
+function defaultHiddenGroup(name,options={}) {
     const key=String(name || '').toLowerCase().replace(/[^a-z0-9]/g,'');
-    return /^(?:(?:left|right)(?:arm|hand)|(?:arm|hand)(?:left|right|l|r))(?:pos)?$/.test(key)
-        || /^(?:mag(?:azine)?extended|extendedmag(?:azine)?|extdmag)\d*$/.test(key);
+    if(/^(?:left(?:arm|hand)|(?:arm|hand)(?:left|l))(?:pos)?$/.test(key))return options.hideLeftArm!==false;
+    if(/^(?:right(?:arm|hand)|(?:arm|hand)(?:right|r))(?:pos)?$/.test(key))return options.hideRightArm!==false;
+    return options.hideExtendedMag!==false && /^(?:mag(?:azine)?extended|extendedmag(?:azine)?|extdmag)\d*$/.test(key);
 }
 
-function hideDefaultParts(project,environment=globalThis) {
+function hideDefaultParts(project,environment=globalThis,options={}) {
     const groups=project.groups || (environment.Project===project?environment.Group?.all:[]) || [];
     const hidden=new Set();
     const visit=node=>{if(hidden.has(node))return;hidden.add(node);for(const child of node.children || [])visit(child);};
-    for(const group of groups) if(defaultHiddenGroup(group.name)) visit(group);
+    for(const group of groups) if(defaultHiddenGroup(group.name,options)) visit(group);
     const changed=[...hidden].filter(node=>node.visibility!==false);
     if(!changed.length) return;
     const groupSet=new Set(groups),changedGroups=changed.filter(node=>groupSet.has(node)),elements=changed.filter(node=>!groupSet.has(node));
@@ -5589,10 +5980,11 @@ const {variantEditor} = require("src/ui/variant-editor.js");
 const {fieldHelp} = require("src/ui/field-help.js");
 const {weaponPicker} = require("src/ui/weapon-picker.js");
 const {collectionPicker} = require("src/ui/collection-picker.js");
-const LIGHT_PALETTES = {
-    'Frutiger Aero': {panel: '#E8F5FC', field: '#F7FCFF', text: '#163C57', muted: '#456A80', border: '#A5C7DA', accent: '#087DB9', selected: '#B8DEF5'},
-    Neo: {...THEMES.Neo, muted: '#526B7C', accent: '#B94229'},
-    Soft: {...THEMES.Soft, muted: '#665E77', accent: '#73529D'}
+const PANEL_PALETTES = {
+    'Frutiger Aero': {panel:'#DFEFF9',field:'#F9FDFF',text:'#183E5B',muted:'#304C65',border:'#7FAAC9',accent:'#176AB3',selected:'#B5D8F5'},
+    Dark: {panel:'#090A0C',field:'#020304',text:'#E9EBEF',muted:'#A0A5AE',border:'#2A2E35',accent:'#91B8FF',selected:'#1A2C45'},
+    Neo: {panel:'#E6F1F0',field:'#F8FCFB',text:'#203E45',muted:'#426168',border:'#92BBB9',accent:'#AC4430',selected:'#B6DAD8'},
+    Soft: {panel:'#F7EFF5',field:'#FFFAFD',text:'#493248',muted:'#6E5469',border:'#CBA9C1',accent:'#88436E',selected:'#E7C7DD'}
 };
 
 function panelComponent(controller) {
@@ -5649,7 +6041,7 @@ function panelComponent(controller) {
                 return draft.weapon ? `${prefix || '…'} | ${draft.label.trim() || '…'}` : draft.label || 'New skin';
             },
             palette() {
-                const theme = LIGHT_PALETTES[this.s.theme] || THEMES[this.s.theme];
+                const theme = PANEL_PALETTES[this.s.theme] || THEMES[this.s.theme];
                 const size = PREVIEW_SIZES[this.s.settings.appearance.previewSize];
                 const sizing = {'--mc-list-limit':this.listMaximum+'px','--mc-preview-size':size+'px','--mc-hud-size':Math.round(size/3)+'px'};
                 if (!theme) return sizing;
@@ -5741,7 +6133,7 @@ function panelComponent(controller) {
             changeTheme(event) { controller.changeTheme(event.target.value); }
         },
         template: `
-        <div class="mcpskins" :class="{'mcpskins-compact':s.settings.appearance.compact,'mcpskins-aero':s.theme === 'Frutiger Aero','mcpskins-light':s.theme === 'Neo' || s.theme === 'Soft','mcpskins-neo':s.theme === 'Neo','mcpskins-soft':s.theme === 'Soft'}" :style="palette">
+        <div class="mcpskins" :class="{'mcpskins-compact':s.settings.appearance.compact,'mcpskins-aero':s.theme === 'Frutiger Aero','mcpskins-dark':s.theme === 'Dark','mcpskins-light':s.theme === 'Neo' || s.theme === 'Soft','mcpskins-neo':s.theme === 'Neo','mcpskins-soft':s.theme === 'Soft'}" :style="palette">
             <header class="mcpskins-header">
                 <div class="mcpskins-brand"><strong>{{pluginTitle}}</strong><button v-if="s.update" type="button" class="mcpskins-update-button" @click="command('openUpdate')" :title="'Update available: v' + s.update.version + '. Open GitHub release.'" :aria-label="'Update available: v' + s.update.version + '. Open GitHub release.'"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 16V3m-5 5l5-5 5 5M4 16v5h16v-5"/></svg></button><span class="mcpskins-muted"> · Made by Mjonter</span></div>
                 <div class="mcpskins-pack-heading">
@@ -6024,46 +6416,6 @@ const variantEditor = {
 module.exports = {variantEditor};
 
 },
-"src/ui/field-help.js": function(module, exports, require) {
-'use strict';
-
-const HELP_TEXT = {
-    "Weapon type": "The type of item this skin is for.",
-    "Weapon ID": "The weapon\u2019s namespace ID, such as tacz:glock_17. Custom pack IDs are also supported.",
-    "Skin ID": "A unique ID for this skin. Use lowercase letters, numbers, and underscores. Leave blank on a new skin to generate one.",
-    "Skin name": "The skin\u2019s display name. The weapon prefix is added automatically.",
-    "Override name prefix": "Use a custom weapon name before the skin name.",
-    "Name prefix": "The text before the separator, such as \u201cGlock-17\u201d in \u201cGlock-17 | Candy Apple\u201d.",
-    "Collection": "The collection this skin belongs to.",
-    "Subtitle": "An optional short flavor line shown beneath the skin\u2019s name.",
-    "Skin author": "The creator of this skin. Leave blank to use the registry file\u2019s author, if one is set.",
-    "Rarity": "The skin\u2019s rarity tier, from Common to Legendary. Automatically scans this pack for custom rarities.",
-    "Label color": "Color used for the skin\u2019s name. Defaults to its assigned rarity color.",
-    "Reset color": "Restore the default color for the selected rarity.",
-    "Description": "A description of the skin shown in game.",
-    "Mark as new": "Show a NEW badge on this skin.",
-    "Limited Edition": "Show a LIMITED badge on this skin.",
-    "Locked text": "Optional text shown while this skin is locked.",
-    "Unlocked by Default": "Make this skin available without requiring an unlock.",
-    "Override Fusion Weight": "Set a custom fusion weight instead of using the default.",
-    "Fusion weight": "The relative chance of getting this skin through fusion. Higher values make it more likely.",
-    "Variants": "Other skins in this file that belong to this skin, such as alternate colorways.",
-    "Level requirements": "Unlock variants by reaching goals while using this skin.",
-    "Unlock variant": "The variant awarded when this level\u2019s requirements are met.",
-    "Kills": "The number of general kills required for this level.",
-    "Headshots": "The number of headshot kills required for this level.",
-    "Player kills": "The number of player kills required for this level."
-};
-
-const fieldHelp = {
-    props: {name: {type: String, required: true}},
-    computed: {text() { return HELP_TEXT[this.name] || ''; }},
-    template: `<span class="mcpskins-field-help" :title="text" :aria-label="name + ': ' + text" tabindex="0" @click.prevent.stop>?</span>`
-};
-
-module.exports = {fieldHelp};
-
-},
 "src/ui/weapon-picker.js": function(module, exports, require) {
 'use strict';
 const {searchWeapons, DEFAULT_TACZ_WEAPONS} = require("src/domain/weapon-options.js");
@@ -6340,9 +6692,20 @@ module.exports = `
 .mcpskins-collection-advanced label {margin:9px 0}
 .mcpskins-collection-odds {border-top:1px solid var(--color-border);padding-top:8px}
 .mcpskins-recent-packs {margin:18px 0 0}
-#mcpskins_pack .button_bar {display:flex;align-items:center;gap:4px}
-#mcpskins_pack .button_bar > .mcpskins-new-pack {margin-left:0;margin-right:auto;background:var(--color-accent);color:var(--color-accent_text)}
-#mcpskins_pack .button_bar > .mcpskins-new-pack:hover {filter:brightness(1.12)}
+.mcpskins-pack-selection {margin-top:14px}
+#mcpskins_pack,#mcpskins_new_pack {--mc-muted:var(--color-subtle_text);--mc-text:var(--color-text);--mc-accent:var(--color-accent)}
+#mcpskins_pack .mcpskins-new-pack .mcpskins-field-help {color:inherit;border-color:currentColor}
+.mcpskins-pack-label {display:block;margin:14px 0 6px}
+.mcpskins-pack-selector {position:relative}
+.mcpskins-pack-trigger {display:flex;justify-content:space-between;align-items:center;text-align:left;width:100%;height:auto;min-height:36px;padding:8px 10px;background:var(--color-back)}
+.mcpskins-pack-selector small {display:block;font-size:11px;color:var(--color-subtle_text);font-weight:400;overflow-wrap:anywhere}
+.mcpskins-pack-menu {position:absolute;left:0;right:0;top:100%;z-index:5;background:var(--color-ui);border:1px solid var(--color-border);box-shadow:0 6px 16px #0005;border-radius:3px}
+.mcpskins-pack-options {max-height:220px;overflow-y:auto;overflow-x:hidden}
+.mcpskins-pack-menu button {display:block;width:100%;height:auto;text-align:left;padding:8px 10px;margin:0;white-space:normal;border-radius:0}
+.mcpskins-pack-options button[aria-selected=true],.mcpskins-pack-options button:hover {background:var(--color-selected)}
+.mcpskins-pack-menu .mcpskins-new-pack {background:var(--color-accent);color:var(--color-accent_text);border-top:1px solid var(--color-border)}
+.mcpskins-pack-menu .mcpskins-new-pack:hover {filter:brightness(1.12)}
+#mcpskins-pack-author {width:100%;box-sizing:border-box;background:var(--color-back);border:1px solid var(--color-border);border-radius:3px;min-height:32px;padding:6px 10px}
 .mcpskins-recent-packs h3 {font-size:14px;margin:0 0 8px}
 .mcpskins-recent-scroll {max-height:240px;overflow:auto;border:1px solid var(--color-border);border-radius:3px}
 .mcpskins-recent-packs table {border-collapse:collapse;width:100%;text-align:left;font-size:13px}
@@ -6407,6 +6770,24 @@ module.exports = `
 .mcpskins-settings-tabs button {text-align:left;min-width:0;width:100%;padding:9px 12px}
 .mcpskins-settings-tabs button.selected {background:var(--color-selected);box-shadow:inset 3px 0 var(--color-accent)}
 .mcpskins-settings-content {min-width:0;padding-right:4px}
+.mcpskins-status-presets {display:flex;flex-direction:column;gap:8px;margin:12px 0}
+.mcpskins-status-preset {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px;background:var(--color-back);border:1px solid var(--color-border);border-radius:4px}
+.mcpskins-status-preset-name {display:flex;align-items:center;gap:8px;min-width:0;overflow-wrap:anywhere}
+.mcpskins-status-preset-name > .material-icons {font-size:20px;flex-shrink:0}
+.mcpskins-status-preset-name small {display:block;font-size:11px;color:var(--color-subtle_text);margin-top:3px}
+.mcpskins-status-preset-actions {display:flex;gap:6px}
+.mcpskins-status-preset-actions button {min-width:0;height:30px;padding:5px 10px;margin:0}
+.mcpskins-status-preset-actions button:last-child {color:#e05a5a}
+.mcpskins-preset-section {border-top:1px solid var(--color-border);margin-top:20px;padding-top:18px}
+.mcpskins-preset-toolbar {display:flex;gap:10px;align-items:flex-end;margin:12px 0}
+.mcpskins-preset-toolbar label {display:flex;flex-direction:column;gap:5px;flex:1;margin:0;min-width:0}
+.mcpskins-preset-toolbar select {width:100%;min-height:32px;background:var(--color-back);padding:5px;border:1px solid var(--color-border);border-radius:3px}
+.mcpskins-preset-toolbar button {margin:0;min-height:32px}
+.mcpskins-preset-editor {max-height:70vh;overflow:auto;font-size:13px}
+.mcpskins-preset-editor label {display:flex;flex-direction:column;gap:6px;margin:10px 0}
+.mcpskins-preset-editor input:not([type=checkbox]),.mcpskins-preset-editor select,.mcpskins-preset-editor textarea {width:100%;box-sizing:border-box;min-height:32px;padding:6px 8px;background:var(--color-back);color:var(--color-text);border:1px solid var(--color-border);border-radius:3px}
+.mcpskins-preset-editor .mcpskins-preset-check {flex-direction:row;align-items:center;gap:8px}
+.mcpskins-preset-check input {width:18px;height:18px;min-width:18px;margin:0}
 .mcpskins-settings h3 {font-size:15px;font-weight:700;margin:0 0 12px}
 .mcpskins-settings-defaults > summary {display:flex;align-items:center;justify-content:space-between;font-size:15px;font-weight:700;cursor:pointer;padding:0 0 10px;list-style:none}
 .mcpskins-settings-defaults > summary::-webkit-details-marker {display:none}
@@ -6559,36 +6940,54 @@ module.exports = `
 .mcpskins-theme {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px solid var(--mc-border);margin-top:12px;padding-top:8px;font-size:11px;color:var(--mc-muted)}
 .mcpskins-theme label {display:flex;align-items:center;gap:8px}
 .mcpskins .mcpskins-variant-warning {border-left-color:#e05a5a;background:rgba(224,90,90,.07)}
-/* Frutiger Aero: sky glass, clear white surfaces, and glossy blue controls. */
-.mcpskins.mcpskins-aero {--color-back:#e8f5fc;--color-dark:#e1eff7;--color-text:#163c57;--color-subtle_text:#456a80;--color-border:#a5c7da;--color-button:#d6edf9;--color-ui:#e6f3fb;--color-selected:#b8def5;--color-accent:#087db9;--color-accent_text:#fff;color-scheme:light;background:radial-gradient(ellipse at 90% 0%,#ffffffd9,transparent 55%),linear-gradient(155deg,#effaff,#d8edf9);text-shadow:none}
-.mcpskins-aero .mcpskins-header {background:linear-gradient(180deg,#ffffffed,#d4ecfacf);border:1px solid #a5c7da;border-radius:9px;box-shadow:inset 0 1px #fff,0 2px 5px #22577a14;padding:9px 12px;margin-bottom:10px}
-.mcpskins-aero .mcpskins-header strong {color:#124e75;text-shadow:0 1px #fff}
-.mcpskins-aero button,.mcpskins-aero input:not([type=checkbox]),.mcpskins-aero select,.mcpskins-aero textarea {border-radius:6px;color:var(--mc-text);text-shadow:none;box-shadow:inset 0 1px 2px #1a54720d}
-.mcpskins-aero input:not([type=checkbox]),.mcpskins-aero textarea {background:#faffff}
-.mcpskins-aero input[readonly] {opacity:1;background:#eaf3f9;color:#456a80}
-.mcpskins-aero input::placeholder,.mcpskins-aero textarea::placeholder {color:#5c7d91;opacity:1}
-.mcpskins-aero button,.mcpskins-aero select {background:linear-gradient(#fff,#d9edf8);box-shadow:inset 0 1px #fff,0 1px 2px #2455741a}
-.mcpskins-aero select option {background:#f7fcff;color:#163c57}
-.mcpskins-aero button:hover:not(:disabled) {background:linear-gradient(#fff,#c5e6f8);border-color:#4e9cc8}
-.mcpskins-aero .mcpskins-primary,.mcpskins-aero .mcpskins-secondary {color:#fff;border:1px solid #086b9e;background:linear-gradient(#4fafd9 0%,#137dae 48%,#086a9e 49%,#075b8e 100%);box-shadow:inset 0 1px #ffffff8c,0 2px 3px #17476626;text-shadow:0 1px #075e8a}
-.mcpskins-aero .mcpskins-primary:hover:not(:disabled),.mcpskins-aero .mcpskins-secondary:hover:not(:disabled) {background:linear-gradient(#66bde4,#1785b6 48%,#0b73a6 49%,#086492);border-color:#075882}
-.mcpskins-aero .mcpskins-pack-title {background:transparent;box-shadow:none;color:#12537d;text-shadow:none}
-.mcpskins-aero .mcpskins-pack-title:hover {background:#ffffff80}
-.mcpskins-aero .mcpskins-table-wrap {background:#f8fcff;border-color:#9abed4;border-radius:8px;box-shadow:inset 0 1px #fff,0 2px 5px #22577a0d}
-.mcpskins-aero .mcpskins-table th {background:linear-gradient(#f9fdff,#d5eaf7);border-bottom:1px solid #a5c7da}
-.mcpskins-aero .mcpskins-table th button,.mcpskins-aero .mcpskins-table th button:hover {background:transparent;box-shadow:none;border-radius:0;color:#174e72;text-shadow:0 1px #fff}
-.mcpskins-aero .mcpskins-table td {border-bottom-color:#d5e6f0}
-.mcpskins-aero .mcpskins-table tbody tr:nth-child(even) {background:#edf6fc}
-.mcpskins-aero .mcpskins-table tbody tr:hover {background:#dceffc}
-.mcpskins-aero .mcpskins-table tbody tr.selected {background:linear-gradient(#c9e9fc,#acd6f1);color:#103b58;box-shadow:inset 3px 0 #087db9}
-.mcpskins-aero .mcpskins-weapon-list {background:#f7fcff;border-color:#8bb8d2;box-shadow:0 5px 14px #17476626}
-.mcpskins-aero .mcpskins-theme {border-top-color:#abcddd}
+/* Vista glass: cyan and indigo chrome, silver surfaces, and green action buttons. */
+.mcpskins.mcpskins-aero {--color-back:var(--mc-field);--color-dark:#d3e6f5;--color-text:var(--mc-text);--color-subtle_text:var(--mc-muted);--color-border:var(--mc-border);--color-button:#e2edf7;--color-ui:#d9eefa;--color-selected:var(--mc-selected);--color-accent:var(--mc-accent);--color-accent_text:#fff;color-scheme:light;background:radial-gradient(ellipse at 0% 0%,#39d5e79c,transparent 55%),radial-gradient(ellipse at 100% 100%,#5c65c842,transparent 60%),linear-gradient(155deg,#d5f3fc,#c8dcf3);text-shadow:none}
+.mcpskins-aero .mcpskins-header {background:linear-gradient(180deg,#62b9d8 0%,#286f9c 35%,#236794 46%,#244f82 47%,#344a91 100%);border:1px solid #386c9b;border-radius:7px;box-shadow:inset 0 1px #e9ffffc9,inset 0 -1px #233f7880,0 2px 5px #18345c30;padding:10px 12px;margin-bottom:10px}
+.mcpskins-aero .mcpskins-header strong {color:#fff;text-shadow:0 1px 2px #143d68}
+.mcpskins-aero .mcpskins-header .mcpskins-muted {color:#eef9ff;text-shadow:0 1px #245080}
+.mcpskins-aero button,.mcpskins-aero input:not([type=checkbox]),.mcpskins-aero select,.mcpskins-aero textarea {border-radius:5px;color:var(--mc-text);text-shadow:none;box-shadow:inset 0 1px 2px #1639590d}
+.mcpskins-aero input:not([type=checkbox]),.mcpskins-aero textarea {background:var(--mc-field)}
+.mcpskins-aero input[readonly] {opacity:1;background:#e9f1f8;color:var(--mc-muted)}
+.mcpskins-aero input::placeholder,.mcpskins-aero textarea::placeholder {color:var(--mc-muted);opacity:1}
+.mcpskins-aero button,.mcpskins-aero select {background:linear-gradient(#ffffff 0%,#eef3f8 48%,#dae5f0 49%,#eaf2fa 100%);box-shadow:inset 0 1px #fff,0 1px 2px #17395926}
+.mcpskins-aero select option {background:var(--mc-field);color:var(--mc-text)}
+.mcpskins-aero button:hover:not(:disabled) {background:linear-gradient(#fff,#cceffa);border-color:#3189bf}
+.mcpskins-aero .mcpskins-primary,.mcpskins-aero .mcpskins-secondary {color:#fff;border:1px solid #275c21;background:linear-gradient(#438633 0%,#347a26 48%,#28661e 49%,#245b1b 100%);box-shadow:inset 0 1px #ccf7bda6,0 1px 3px #17395940;text-shadow:0 1px #1d4a18}
+.mcpskins-aero .mcpskins-primary:hover:not(:disabled),.mcpskins-aero .mcpskins-secondary:hover:not(:disabled) {background:linear-gradient(#4b9138,#2d6f21);border-color:#204d1b}
+.mcpskins-aero .mcpskins-pack-title {background:transparent;box-shadow:none;color:#fff;text-shadow:0 1px 2px #143d68}
+.mcpskins-aero .mcpskins-pack-title:hover {background:#ffffff20}
+.mcpskins-aero .mcpskins-table-wrap {background:var(--mc-field);border-color:var(--mc-border);border-radius:5px;box-shadow:inset 0 1px #fff,0 2px 5px #1d406218}
+.mcpskins-aero .mcpskins-table th {background:linear-gradient(#f9fdff,#cfdfef);border-bottom:1px solid var(--mc-border)}
+.mcpskins-aero .mcpskins-table th button,.mcpskins-aero .mcpskins-table th button:hover {background:transparent;box-shadow:none;border-radius:0;color:var(--mc-text);text-shadow:0 1px #fff}
+.mcpskins-aero .mcpskins-table td {border-bottom-color:#dce8f2}
+.mcpskins-aero .mcpskins-table tbody tr:nth-child(even) {background:#edf5fc}
+.mcpskins-aero .mcpskins-table tbody tr:hover {background:#d5edf9}
+.mcpskins-aero .mcpskins-table tbody tr.selected {background:linear-gradient(#d1edff,#b0d0f1);color:#153750;box-shadow:inset 3px 0 #2377b6}
+.mcpskins-aero .mcpskins-weapon-list {background:var(--mc-field);border-color:var(--mc-border);box-shadow:0 5px 14px #17395930}
+.mcpskins-aero .mcpskins-field-heading,.mcpskins-aero .mcpskins-advanced > summary {background:linear-gradient(#f4fbff,#cbdff0);border-color:var(--mc-border);box-shadow:inset 0 1px #ffffffb3}
 .mcpskins-aero .mcpskins-color .mcpskins-swatch {background-image:none}
-.mcpskins-aero ::-webkit-scrollbar-track {background:#e5f0f7}
-.mcpskins-aero ::-webkit-scrollbar-thumb {background:#92b9d0;border:2px solid #e5f0f7;border-radius:8px}
+.mcpskins-aero ::-webkit-scrollbar-track {background:#e0ecf6}
+.mcpskins-aero ::-webkit-scrollbar-thumb {background:linear-gradient(90deg,#c5dced,#8fb6d0);border:2px solid #e0ecf6;border-radius:5px}
+.mcpskins-aero .mcpskins-secondary.mcpskins-health-button {background:linear-gradient(#fff,#d8e8f5);border-color:#6e98b8;text-shadow:none}
+.mcpskins-aero .mcpskins-health-button[data-health="good"],.mcpskins-light .mcpskins-health-button[data-health="good"] {color:#176335}
+.mcpskins-aero .mcpskins-health-button[data-health="warning"],.mcpskins-light .mcpskins-health-button[data-health="warning"] {color:#845600}
+.mcpskins-aero .mcpskins-health-button[data-health="error"],.mcpskins-light .mcpskins-health-button[data-health="error"] {color:#b22936}
+/* Dark stays neutral and near-black, including native controls nested in the panel. */
+.mcpskins.mcpskins-dark {--color-back:var(--mc-field);--color-dark:#050607;--color-ui:var(--mc-panel);--color-text:var(--mc-text);--color-subtle_text:var(--mc-muted);--color-border:var(--mc-border);--color-button:#191c21;--color-selected:var(--mc-selected);--color-accent:var(--mc-accent);--color-accent_text:#0a111d;color-scheme:dark;background:var(--mc-panel)}
+.mcpskins-dark .mcpskins-header {background:#111317;border:1px solid var(--mc-border);border-radius:5px}
+.mcpskins-dark input::placeholder,.mcpskins-dark textarea::placeholder {color:var(--mc-muted);opacity:1}
+.mcpskins-dark button,.mcpskins-dark select {background:#171a1f;box-shadow:none}
+.mcpskins-dark button:hover:not(:disabled) {background:#232831;border-color:#566b89}
+.mcpskins-dark .mcpskins-primary,.mcpskins-dark .mcpskins-secondary {background:#1b2e49;color:#e3edff;border:1px solid #3e5c83}
+.mcpskins-dark .mcpskins-table th {background:#111317}
+.mcpskins-dark .mcpskins-table tbody tr:nth-child(even) {background:#0d0f12}
+.mcpskins-dark .mcpskins-table tbody tr:hover {background:#151b24}
+.mcpskins-dark .mcpskins-table tbody tr.selected {background:var(--mc-selected)}
+.mcpskins-dark .mcpskins-field-heading,.mcpskins-dark .mcpskins-advanced > summary {background:#14181e}
+.mcpskins-dark .mcpskins-table th button {background:transparent}
 /* Neo and Soft share the glass surfaces with their own accent and surface colors. */
-.mcpskins-neo {--mc-glass-tint:#edf5fa;--mc-glass-deep:#d9e7f0;--mc-glass-zebra:#eef4f8;--mc-glass-hover:#e0edf5;--mc-glass-strong:#922f1c;--mc-glass-button-start:#e89a80;--mc-glass-button-mid:#b94229;--mc-glass-button-end:#97321e;--mc-glass-selected:#cce2f0;--mc-glass-scroll:#a2b8c8}
-.mcpskins-soft {--mc-glass-tint:#f8f4fc;--mc-glass-deep:#e7dff2;--mc-glass-zebra:#f5f1fa;--mc-glass-hover:#eee5f7;--mc-glass-strong:#5e3e85;--mc-glass-button-start:#b69bcf;--mc-glass-button-mid:#7956a1;--mc-glass-button-end:#5e3e85;--mc-glass-selected:#e1d4f0;--mc-glass-scroll:#b7a8ca}
+.mcpskins-neo {--mc-glass-tint:#e8f5f3;--mc-glass-deep:#cee3e0;--mc-glass-zebra:#eff7f5;--mc-glass-hover:#d5ece7;--mc-glass-strong:#873321;--mc-glass-button-start:#b95a42;--mc-glass-button-mid:#a5442d;--mc-glass-button-end:#8f3523;--mc-glass-selected:#b8dcd6;--mc-glass-scroll:#90b4ad}
+.mcpskins-soft {--mc-glass-tint:#fbf0f7;--mc-glass-deep:#ecd9e6;--mc-glass-zebra:#faf3f8;--mc-glass-hover:#f2dfeC;--mc-glass-strong:#6d3257;--mc-glass-button-start:#a55787;--mc-glass-button-mid:#88436e;--mc-glass-button-end:#773660;--mc-glass-selected:#e7c7dd;--mc-glass-scroll:#c1a0b8}
 .mcpskins.mcpskins-light {--color-back:var(--mc-panel);--color-dark:var(--mc-glass-deep);--color-text:var(--mc-text);--color-subtle_text:var(--mc-muted);--color-border:var(--mc-border);--color-button:var(--mc-glass-deep);--color-ui:var(--mc-glass-tint);--color-selected:var(--mc-selected);--color-accent:var(--mc-accent);--color-accent_text:#fff;color-scheme:light;background:radial-gradient(ellipse at 90% 0%,#ffffffd9,transparent 55%),linear-gradient(155deg,var(--mc-glass-tint),var(--mc-glass-deep));text-shadow:none}
 .mcpskins-light .mcpskins-header {background:linear-gradient(180deg,#ffffffed,var(--mc-glass-deep));border:1px solid var(--mc-border);border-radius:9px;box-shadow:inset 0 1px #fff,0 2px 5px #25334e14;padding:9px 12px;margin-bottom:10px}
 .mcpskins-light .mcpskins-header strong {color:var(--mc-text);text-shadow:0 1px #fff}
@@ -6601,6 +7000,7 @@ module.exports = `
 .mcpskins-light button:hover:not(:disabled) {background:linear-gradient(#fff,var(--mc-glass-hover));border-color:var(--mc-accent)}
 .mcpskins-light .mcpskins-primary,.mcpskins-light .mcpskins-secondary {color:#fff;border:1px solid var(--mc-glass-strong);background:linear-gradient(var(--mc-glass-button-start) 0%,var(--mc-glass-button-mid) 48%,var(--mc-glass-button-end) 49%,var(--mc-glass-strong) 100%);box-shadow:inset 0 1px #ffffff8c,0 2px 3px #25334e26;text-shadow:0 1px var(--mc-glass-strong)}
 .mcpskins-light .mcpskins-primary:hover:not(:disabled),.mcpskins-light .mcpskins-secondary:hover:not(:disabled) {background:linear-gradient(var(--mc-glass-button-start),var(--mc-glass-button-mid));border-color:var(--mc-glass-strong)}
+.mcpskins-light .mcpskins-secondary.mcpskins-health-button {background:linear-gradient(#fff,var(--mc-glass-deep));border-color:var(--mc-border);text-shadow:none}
 .mcpskins-light .mcpskins-pack-title {background:transparent;box-shadow:none;color:var(--mc-glass-strong);text-shadow:none}
 .mcpskins-light .mcpskins-pack-title:hover {background:#ffffff80}
 .mcpskins-light .mcpskins-table-wrap {background:var(--mc-field);border-color:var(--mc-border);border-radius:8px;box-shadow:inset 0 1px #fff,0 2px 5px #25334e0d}
@@ -6612,6 +7012,7 @@ module.exports = `
 .mcpskins-light .mcpskins-table tbody tr.selected {background:linear-gradient(var(--mc-glass-hover),var(--mc-glass-selected));color:var(--mc-text);box-shadow:inset 3px 0 var(--mc-accent)}
 .mcpskins-light .mcpskins-weapon-list {background:var(--mc-field);border-color:var(--mc-border);box-shadow:0 5px 14px #25334e26}
 .mcpskins-light .mcpskins-color .mcpskins-swatch {background-image:none}
+.mcpskins-light .mcpskins-field-heading,.mcpskins-light .mcpskins-advanced > summary {background:linear-gradient(var(--mc-glass-tint),var(--mc-glass-deep));box-shadow:inset 0 1px #ffffffb3}
 .mcpskins-light ::-webkit-scrollbar-track {background:var(--mc-glass-zebra)}
 .mcpskins-light ::-webkit-scrollbar-thumb {background:var(--mc-glass-scroll);border:2px solid var(--mc-glass-zebra);border-radius:8px}
 @container (min-width:500px) {.mcpskins-editor {display:grid;grid-template-columns:minmax(220px,1fr) minmax(180px,var(--mc-preview-size,256px));gap:16px}.mcpskins-previews {margin-top:0}}

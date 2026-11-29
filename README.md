@@ -1,4 +1,4 @@
-# MCPSkins Manager v1.2.3
+# MCPSkins Manager v1.2.4
 
 A Blockbench plugin for creating and managing MCPSkins packs. Made to make skin creation a less tedious and annoying process, with less digging through folders and editing JSON by hand.
 
@@ -9,8 +9,8 @@ Made by **Mjonter**. Requires **Blockbench desktop 5.1.0 or newer**.
 1. Download `mcpskins_asset_manager.js` from [Releases](https://github.com/DrMjonter/MCPSkins-Manager/releases). If you downloaded the ZIP, extract it first.
 2. In Blockbench, go to **File > Plugins > Load Plugin from File** and select the `.js` file.
 3. Click **Open MCPSkins Manager** on the start screen, or open it from the **File** or **Tools** menu. You don't need a model open first.
-4. Click **Select Pack** and choose your pack folder, for example `mcpskins/my_pack`. Check that the namespace matches the folder containing your skin registries.
-5. Starting from scratch? Click **New Pack** in that window. Choose the parent directory, folder name, namespace, pack name, and author. The manager creates the folders and opens the pack. Existing folders are kept safe.
+4. Click **Select Pack** and choose your Minecraft instance's `mcpskins` directory. Open the **Pack** dropdown and select a pack inside it. Namespaces are detected automatically; packs with multiple namespaces have a labeled choice for each one.
+5. Starting from scratch? Choose **+ New Pack** at the bottom of the pack dropdown. Choose the folder name, namespace, pack name, and author. The manager creates the folders inside the selected `mcpskins` directory and opens the pack. Existing folders are kept safe.
 
 <img width="1250" alt="MCPSkins Manager in Blockbench" src="https://github.com/user-attachments/assets/ec405ac1-70f0-40de-8020-e9ad0d3f937f" />
 
@@ -54,6 +54,8 @@ Adjust the size, padding, and icon rotation, flip the image if needed, or add a 
 Choose which images to save, then click **Save Images**. Files use the skin's `_icon.png` and `_hud.png` names. Existing images require confirmation before replacement. Animated images and unsaved edits to the destination textures are protected.
 
 You can also add **Generate Icons / HUD** through Blockbench's toolbar customization or assign it a shortcut. Right-click a toolbar, choose **Customize**, and search for **Generate Icons / HUD**. It opens the generator for the current project's skin in the selected pack.
+
+Use **Save as Preset** to keep framing, output sizes, and glow settings for later. Pick a saved preset in the generator, or set one as the default under **Settings > Presets**. Glow always uses the current skin's rarity color.
 
 ## LOD models and textures
 
@@ -111,6 +113,8 @@ Click it to open the report. It checks saved registries, textures, geometry when
 
 Click **Export...** to make a ZIP. Use the collection and status checkboxes to include or exclude groups, then adjust individual skins in the list. Mixed checkboxes mean only some skins in that group are selected.
 
+**Save Selection as Preset** keeps selected collections and statuses as reusable rules. Individual selections stay linked to that pack. Manage the rules or choose a default under **Settings > Presets**, then apply a preset from the export window. Rules use the pack's current saved skins, so matching new skins are included too.
+
 - **Export Pack:** Includes only the selected skins and runtime files, including Collection Cases metadata and referenced resources. Leaves out editing models, `.bbmodel` files, animation working folders, and unused images.
 - **Export Full:** Includes the entire pack, all skins, and project files, regardless of the selection.
 
@@ -120,8 +124,9 @@ The ZIP name starts as `<PackName>_<Author>_<version>.zip`. Set the pack version
 
 Click the settings icon beside **Select Pack** to make the manager work the way you like. Changes save automatically and apply across packs.
 
-- **General:** Choose defaults for new skins and automatic asset preparation.
+- **General:** Control update notifications, asset preparation, and model visibility defaults.
 - **Appearance:** Adjust the list, texture previews, and theme.
+- **Presets:** Set Skin Defaults and manage custom statuses, Icon/HUD presets, and export presets, with optional defaults for the generator and export window.
 - **Debug:** Customize health checks or restore the default settings with **Factory Reset**.
 
 The help icons provide quick access to the plugin wiki, MCPSkins wiki, Discord, and template files.

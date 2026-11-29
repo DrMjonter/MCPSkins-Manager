@@ -74,6 +74,7 @@ class Manager {
         this.clear();
         this.duplicateSource = row;
         const draft = this.draftForRow(row), original = draft.id;
+        draft.progress=this.state.settings.defaults.progress;
         let suffix = '_copy', number = 2;
         const folder = this.repository.paths.textures(draft.weapon), path = this.repository.paths.path;
         const exists = id => (this.repository.paths.modelForSkin(draft.weapon, id, draft.kind) && this.repository.fs.existsSync(this.repository.paths.modelForSkin(draft.weapon, id, draft.kind))) || this.state.rows.some(item => item.filename === row.filename && item.skin.id === id)

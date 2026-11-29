@@ -44,7 +44,7 @@ function exportInventory(fs,paths,metadata={},customStatuses=[]) {
             });
         } catch(error){errors.push(name+': '+error.message);}
     }
-    return {files,registries,rows,errors};
+    return {files,registries,rows,errors,paths};
 }
 function exportFilename(title,author,version) {
     const part=value=>String(value||'').trim().replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/g,'');

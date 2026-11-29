@@ -1,6 +1,15 @@
 'use strict';
 
 const HELP_TEXT = {
+    "MCPSkins Directory": "Your mcpskins folder. Usually found in (.minecraft/mcpskins) Packs inside this folder appear in the pack selector.",
+    "Pack": "Select the pack you want to manage or create a new pack.",
+    "Author": "The creator or team behind this pack. Separate from individual skin authors.",
+    "New Pack": "Create a new pack inside the mcpskins directory.",
+    "Recent Packs": "Previously opened packs. Click an entry to open it.",
+    "Folder Name": "The folder created for your pack inside the mcpskins directory. Use a unique name.",
+    "Namespace": "The unique identifier used for this pack’s data files. No spaces or capital letters.",
+    "Pack Name": "The display name shown in the manager and recent packs list.",
+    "New pack author": "The creator or team behind this pack. Separate from individual skin authors. Optional.",
     "Weapon type": "The type of item this skin is for.",
     "Weapon ID": "The weapon\u2019s namespace ID, such as tacz:glock_17. Custom pack IDs are also supported.",
     "Skin ID": "A unique ID for this skin. Use lowercase letters, numbers, and underscores. Leave blank on a new skin to generate one.",
@@ -28,10 +37,19 @@ const HELP_TEXT = {
     "Player kills": "The number of player kills required for this level."
 };
 
+const helpText=name=>HELP_TEXT[name] || '';
+function helpMarker(document,name) {
+    const marker=document.createElement('span');
+    marker.className='mcpskins-field-help';marker.textContent='?';marker.title=helpText(name);marker.tabIndex=0;
+    marker.setAttribute('aria-label',name+': '+helpText(name));
+    marker.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();});
+    return marker;
+}
+
 const fieldHelp = {
     props: {name: {type: String, required: true}},
-    computed: {text() { return HELP_TEXT[this.name] || ''; }},
+    computed: {text() { return helpText(this.name); }},
     template: `<span class="mcpskins-field-help" :title="text" :aria-label="name + ': ' + text" tabindex="0" @click.prevent.stop>?</span>`
 };
 
-module.exports = {fieldHelp};
+module.exports = {fieldHelp,helpText,helpMarker};

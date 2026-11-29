@@ -293,22 +293,69 @@ test('startup requests only folder-scoped access and leaves the pack untouched',
     assert.deepEqual(fs.readdirSync(root), []);
 });
 
-test('pack popup selects a pack directory, derives its parent, and preserves settings compatibility', async t => {
+function choosePackInDialog(dialog,directory) {
+    const root=path.dirname(directory);
+    dialog.options.onFormChange({mcpskins_directory:''});
+    dialog.values.mcpskins_directory=root;
+    dialog.options.onFormChange(dialog.values);
+    const pack=dialog.options.component.data().s.packs.find(pack=>pack.directory===directory);
+    assert.ok(pack,'Pack is listed: '+directory);
+    dialog.options.component.methods.choose(pack);
+}
+
+test('pack selector renders detected packs with New Pack last and keeps author below the selector',t=>{
+    const Vue=installedVue();if(!Vue){t.skip('Installed Blockbench bundle not available');return;}
+    const {controller,root}=setup(t),dialogs=dialogEnvironment(t);
+    const pack=path.join(root,'first');fs.mkdirSync(path.join(pack,'data','skin_namespace','skins'),{recursive:true});
+    fs.writeFileSync(path.join(pack,'mcpskins_manager.json'),JSON.stringify({title:'<Custom Pack>',author:'Team'}));
+    controller.configure();const dialog=dialogs.at(-1),component=dialog.options.component,state=component.data().s;
+    assert.equal(state.author,'Team');assert.equal(state.packs[0].namespace,'skin_namespace');assert.ok(!Object.hasOwn(dialog.options.form,'pack_namespace'));
+    const errors=[],oldWarn=Vue.config.warnHandler,oldError=Vue.config.errorHandler;Vue.config.warnHandler=m=>errors.push(m);Vue.config.errorHandler=e=>errors.push(e.message);
+    try {
+        const {packSelector}=require('../src/ui/pack-selector'),selector=new Vue({...packSelector,...Vue.compile(packSelector.template),propsData:{packs:state.packs,value:state.selectedKey,canCreate:true}});selector.open=true;
+        const flatten=node=>[node,...(node.children || []).flatMap(flatten)],nodes=flatten(selector._render());
+        const buttons=nodes.filter(node=>node.tag==='button');assert.equal(buttons.at(-1).children[0].text.trim(),'+ New Pack');assert.ok(nodes.some(node=>node.text==='<Custom Pack>'));
+        selector.$destroy();const view=new Vue({...component,...Vue.compile(component.template)});assert.ok(view._render());view.$destroy();assert.deepEqual(errors,[]);
+    }finally{Vue.config.warnHandler=oldWarn;Vue.config.errorHandler=oldError;}
+});
+
+test('New Pack uses the directory currently being browsed and stale selections cannot open deleted packs',async t=>{
+    const {controller,root,globals}=setup(t),dialogs=dialogEnvironment(t);
+    const otherRoot=path.join(root,'other-instance','mcpskins');fs.mkdirSync(path.join(otherRoot,'Test','data','test','skins'),{recursive:true});
+    controller.configure();const picker=dialogs.at(-1);picker.values.mcpskins_directory=otherRoot;picker.options.onFormChange(picker.values);
+    picker.options.component.methods.createPack();assert.equal(Object.hasOwn(dialogs.at(-1).options.form,'parent_directory'),false);
+    fs.rmSync(path.join(otherRoot,'Test'),{recursive:true});picker.options.onConfirm(picker.values);
+    await new Promise(resolve=>setImmediate(resolve));assert.match(globals.prompt.options.message,/does not exist/);assert.equal(fs.existsSync(path.join(otherRoot,'skin_manager_settings.json')),false);
+});
+
+test('New Pack creates only inside the mcpskins directory selected in the pack browser',async t=>{
+    const {controller,root}=setup(t),dialogs=dialogEnvironment(t);
+    const selectedRoot=path.join(root,'selected','mcpskins');fs.mkdirSync(selectedRoot,{recursive:true});
+    controller.configure();const picker=dialogs.at(-1);picker.values.mcpskins_directory=selectedRoot;picker.options.onFormChange(picker.values);
+    picker.options.component.methods.createPack();const creation=dialogs.at(-1);
+    assert.deepEqual(Object.keys(creation.options.form),['pack_folder','pack_namespace','pack_title','pack_author']);
+    creation.options.onConfirm({pack_folder:'NewTeam',pack_namespace:'team',pack_title:'Team Pack',parent_directory:root});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(controller.manager.repository.paths.pack,path.join(selectedRoot,'NewTeam'));
+    assert.ok(fs.existsSync(path.join(selectedRoot,'NewTeam','data','team','skins')));
+    assert.equal(fs.existsSync(path.join(root,'NewTeam')),false);
+});
+
+test('pack popup selects the mcpskins root and a discovered pack with an automatically detected namespace', async t => {
     const {controller, root, local, nativeRequire} = setup(t);
     const dialogs = dialogEnvironment(t);
     const pack = path.join(root, 'kelpco');
-    fs.mkdirSync(pack);
+    fs.mkdirSync(path.join(pack,'data','kchs','skins'),{recursive:true});
     // Saved folder must never replace the folder explicitly selected in the picker.
     fs.writeFileSync(path.join(root, 'skin_manager_settings.json'), JSON.stringify({pack_folder: 'PreviousPack', pack_namespace: 'kchs'}));
     controller.configure();
     const dialog = dialogs.at(-1);
-    assert.deepEqual(Object.keys(dialog.options.form), ['pack_directory', 'pack_namespace', 'pack_author']);
-    assert.equal(dialog.options.form.pack_directory.type, 'folder');
-    dialog.values.pack_directory = pack;
-    dialog.options.onFormChange(dialog.values);
-    assert.equal(dialog.values.pack_directory, pack);
-    assert.equal(dialog.values.pack_namespace, 'kchs');
-    dialog.options.onConfirm({...dialog.values, pack_namespace: 'KCHS'});
+    assert.deepEqual(Object.keys(dialog.options.form), ['mcpskins_directory']);
+    assert.equal(dialog.options.form.mcpskins_directory.type, 'folder');
+    choosePackInDialog(dialog,pack);
+    assert.equal(dialog.values.mcpskins_directory,root);
+    assert.equal(dialog.options.component.data().s.packs[0].namespace,'kchs');
+    dialog.options.onConfirm(dialog.values);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(dialog.visible, false);
     assert.equal(controller.manager.repository.paths.pack, pack);
@@ -328,12 +375,12 @@ test('canceling a directory switch keeps unsaved edits and leaves pack settings 
     const {controller, root, globals} = setup(t);
     const dialogs = dialogEnvironment(t);
     const pack = path.join(root, 'OtherPack');
-    fs.mkdirSync(pack);
+    fs.mkdirSync(path.join(pack,'data','other','skins'),{recursive:true});
     controller.manager.clear();
     controller.edit('label', 'Keep this');
     controller.configure();
     const dialog = dialogs.at(-1);
-    dialog.options.onConfirm({pack_directory: pack, pack_namespace: 'other'});
+    choosePackInDialog(dialog,pack);dialog.options.onConfirm(dialog.values);
     globals.prompt.callback(globals.prompt.options.buttons.indexOf('Cancel'));
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(dialog.visible, true);
@@ -348,9 +395,9 @@ test('nonexistent pack directory cannot be applied or create parent settings', a
     const dialogs = dialogEnvironment(t);
     controller.configure();
     const dialog = dialogs.at(-1);
-    dialog.options.onConfirm({pack_directory: path.join(root, 'MissingPack'), pack_namespace: 'example'});
+    dialog.values.mcpskins_directory=path.join(root,'MissingRoot');dialog.options.onFormChange(dialog.values);
     await new Promise(resolve => setImmediate(resolve));
-    assert.match(globals.prompt.options.message, /does not exist/);
+    assert.match(globals.prompt.options.message, /not a directory|does not exist/);
     assert.equal(dialog.visible, true);
     assert.equal(fs.existsSync(path.join(root, 'skin_manager_settings.json')), false);
 });
@@ -360,9 +407,9 @@ test('New Pack creates the layout, saves metadata, opens it, and remembers it', 
     const dialogs = dialogEnvironment(t);
     controller.configure();
     const select = dialogs.at(-1);
-    assert.deepEqual(select.options.buttons,['New Pack','Confirm','Cancel']);
-    assert.equal(select.options.confirmIndex,1);assert.equal(select.options.cancelIndex,2);
-    assert.equal(select.options.onButton(0),false);
+    assert.deepEqual(select.options.buttons,['Confirm','Cancel']);
+    assert.equal(select.options.confirmIndex,0);assert.equal(select.options.cancelIndex,1);
+    select.options.component.methods.createPack();
     const dialog = dialogs.at(-1);
     assert.equal(dialog.id, 'mcpskins_new_pack');
     dialog.options.onConfirm({parent_directory: root, pack_folder: 'TeamPack', pack_namespace: 'TEAM', pack_title: 'Team Skins', pack_author: 'Our Team'});
@@ -387,7 +434,7 @@ test('canceling unsaved edits during New Pack leaves the filesystem untouched', 
     controller.manager.clear();
     controller.edit('label', 'Keep me');
     controller.configure();
-    dialogs.at(-1).options.onButton(0);
+    dialogs.at(-1).options.component.methods.createPack();
     const dialog = dialogs.at(-1);
     dialog.options.onConfirm({parent_directory: root, pack_folder: 'Canceled', pack_namespace: 'test'});
     await new Promise(resolve => setImmediate(resolve));
@@ -778,12 +825,15 @@ function installedVue() {
     const file = header.files.dist.files['bundle.js'];
     const offset = 8 + bytes.readUInt32LE(4) + Number(file.offset);
     const bundle = bytes.subarray(offset, offset + file.size).toString();
-    const start = bundle.indexOf('var ID=Ft(');
-    const next = /;var \w+=Ft\(/.exec(bundle.slice(start + 12));
-    if (start < 0 || !next) return null;
-    const end = start + 12 + next.index + 1;
+    const vueAssignment=bundle.indexOf('.Vue=');
+    const factory=[...bundle.slice(0,vueAssignment).matchAll(/var (\w+)=Ft\(/g)].at(-1);
+    if(vueAssignment<0 || !factory)return null;
+    const start=factory.index,bodyStart=start+factory[0].length;
+    const next = /;var \w+=Ft\(/.exec(bundle.slice(bodyStart));
+    if (!next) return null;
+    const end = bodyStart + next.index + 1;
     const context = {console, setTimeout, clearTimeout, document: {createElement() { return {set innerHTML(text) { this.textContent = text; }}; }}};
-    vm.runInNewContext('var Ft=fn=>()=>{const m={exports:{}};fn(m.exports,m);return m.exports};\n' + bundle.slice(start, end) + '\nvar Vue=ID();', context);
+    vm.runInNewContext('var Ft=fn=>()=>{const m={exports:{}};fn(m.exports,m);return m.exports};\n' + bundle.slice(start, end) + '\nvar Vue='+factory[1]+'();', context);
     return context.Vue;
 }
 
@@ -1104,7 +1154,8 @@ test('recent packs persist name, author, path and namespace and reopen from the 
     assert.equal(recent.title, 'First pack');
     assert.equal(recent.author, 'Mjonter');
     assert.equal(recent.directory, repository.paths.pack);
-    firstDialog.options.onConfirm({pack_directory: other, pack_namespace: 'custom_namespace'});
+    fs.mkdirSync(path.join(other,'data','custom_namespace','skins'),{recursive:true});
+    choosePackInDialog(firstDialog,other);firstDialog.options.onConfirm(firstDialog.values);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(manager.state.folder, 'OtherPack');
     controller.configure();
@@ -1178,9 +1229,8 @@ test('Author field auto-saves pack metadata and updates the recent list without 
     controller.edit('description', 'Keep draft');
     controller.configure();
     const dialog = dialogs.at(-1);
-    assert.equal(dialog.options.form.pack_author.label, 'Author');
-    dialog.values.pack_author = 'Mjonter';
-    dialog.options.onFormChange(dialog.values);
+    assert.ok(dialog.options.component.template.includes('Author'));
+    dialog.options.component.methods.author({target:{value:'Mjonter'}});
     const metadata = path.join(repository.paths.pack, 'mcpskins_manager.json');
     assert.equal(JSON.parse(fs.readFileSync(metadata, 'utf8')).author, 'Mjonter');
     assert.equal(manager.state.packMetadata.author, 'Mjonter');
@@ -1191,18 +1241,15 @@ test('Author field auto-saves pack metadata and updates the recent list without 
     fs.mkdirSync(other);
     const otherMetadata = path.join(other, 'mcpskins_manager.json');
     fs.writeFileSync(otherMetadata, JSON.stringify({title: 'Other', author: 'Someone', future: 123}));
-    dialog.values.pack_directory = other;
-    dialog.options.onFormChange(dialog.values);
-    assert.equal(dialog.values.pack_author, 'Someone');
+    choosePackInDialog(dialog,other);
+    assert.equal(dialog.options.component.data().s.author,'Someone');
     assert.equal(JSON.parse(fs.readFileSync(otherMetadata, 'utf8')).author, 'Someone');
-    dialog.values.pack_author = 'Different author';
-    dialog.options.onFormChange(dialog.values);
+    dialog.options.component.methods.author({target:{value:'Different author'}});
     assert.deepEqual(JSON.parse(fs.readFileSync(otherMetadata, 'utf8')), {title: 'Other', author: 'Different author', future: 123});
     assert.equal(JSON.parse(fs.readFileSync(metadata, 'utf8')).author, 'Mjonter');
     assert.equal(manager.state.packMetadata.author, 'Mjonter');
     assert.equal(manager.state.folder, 'Example');
-    dialog.values.pack_author = '';
-    dialog.options.onFormChange(dialog.values);
+    dialog.options.component.methods.author({target:{value:''}});
     assert.equal(JSON.parse(fs.readFileSync(otherMetadata, 'utf8')).author, '');
 });
 
@@ -1797,10 +1844,10 @@ test('canceling a required name-prefix prompt cancels Save and Continue too', as
 test('Save and Continue saves the old pack before applying a pack switch', async t => {
     const {controller, manager, rows, repository, globals, root} = multipleSkins(t), dialogs = dialogEnvironment(t);
     manager.select(rows[0]); controller.edit('description', 'Saved in old pack');
-    const other = path.join(root, 'Other'); fs.mkdirSync(other);
+    const other = path.join(root, 'Other'); fs.mkdirSync(path.join(other,'data','other','skins'),{recursive:true});
     controller.configure();
     const dialog = dialogs.at(-1);
-    dialog.options.onConfirm({pack_directory: other, pack_namespace: 'other'});
+    choosePackInDialog(dialog,other);dialog.options.onConfirm(dialog.values);
     chooseUnsaved(globals, 'Save and Continue');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(manager.state.folder, 'Other');
@@ -2274,10 +2321,12 @@ test('Settings opens without a pack, renders section tabs and keeps the help ico
     let opened;globals.Blockbench.openLink=url=>{opened=url;};
     const component=dialogs.at(-1).options.component,view=new Vue({...component,...Vue.compile(component.template)});
     assert.equal(view.tab,'general');assert.ok(view._render());
+    assert.deepEqual(flatten(view._render()).filter(node=>node.data?.attrs?.role==='tab').map(node=>node.children[0].text),['General','Appearance','Presets','Debug']);
     view.tab='appearance';view.edit('appearance','compact',{target:{type:'checkbox',checked:true}});
     assert.equal(controller.manager.state.settings.appearance.compact,true);assert.ok(panel._render().data.class['mcpskins-compact']);
     view.edit('appearance','previewSize',{target:{value:'large'}});assert.equal(panel.palette['--mc-preview-size'],'384px');
     view.tab='debug';assert.ok(view._render());
+    view.tab='presets';assert.ok(view._render());
     const helpDefinition=component.components['help-links'],help=new Vue({...helpDefinition,...Vue.compile(helpDefinition.template)});
     assert.deepEqual(Array.from(help.links,link=>link.label),['MCPSkins Wiki','MCPManager Wiki','MCPSkins Discord','Templates']);
     help.open(help.links[0]);assert.equal(opened,help.links[0].url);
@@ -2462,6 +2511,93 @@ test('Custom Status dialog cancels safely, validates inputs, and persists status
     dialog=controller.createCustomStatus();form=dialog.options.component.data().status;Object.assign(form,{name:'for review',order:'3',color:'#FFFFFF'});
     assert.equal(dialog.options.onConfirm(),false);assert.match(form.error,/already exists/);assert.equal(dialog.visible,true);
     Object.assign(form,{name:'Unique',order:'1.5'});assert.equal(dialog.options.onConfirm(),false);assert.match(form.error,/whole number/);assert.equal(manager.state.settings.customStatuses.length,1);
+});
+
+test('update notification preference prevents startup requests and cancels pending checks when disabled',async t=>{
+    const {nativeRequire}=setup(t),local=storage(),pending=[];
+    local.setItem('mcpskins_asset_manager.settings.v1',JSON.stringify({general:{updateNotifications:false}}));
+    const controller=new Controller(nativeRequire,local,{fetch:()=>new Promise(resolve=>pending.push(resolve))});t.after(()=>controller.dispose());
+    controller.start();assert.equal(pending.length,0);
+    controller.updateSettings('general','updateNotifications',true);assert.equal(pending.length,1);
+    controller.updateSettings('general','updateNotifications',false);assert.equal(controller.manager.state.update,null);
+    controller.updateSettings('general','updateNotifications',true);assert.equal(pending.length,2);
+    pending[1]({ok:true,json:async()=>({tag_name:'v999.0.0'})});await controller.checkForUpdates();
+    pending[0]({ok:true,json:async()=>({tag_name:'v998.0.0'})});await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(controller.manager.state.update.version,'999.0.0');
+});
+
+test('default progress applies on first save, preserves later status changes, and is kept out of skin JSON',async t=>{
+    const {controller,repository}=healthySavedPack(t);controller.updateSettings('defaults','progress','wip');
+    controller.manager.clear();Object.assign(controller.manager.state.draft,{weapon:'tacz:uzi',label:'Brand New',collection:'Test',description:'New skin'});
+    controller.updateSettings('defaults','progress','planned');
+    controller.saveNow();const row=controller.manager.selected,{rowStatus}=require('../src/domain/status');
+    assert.equal(rowStatus(controller.manager.state.packMetadata,repository.paths,row).label,'WIP');
+    assert.equal(Object.hasOwn(repository.read(row.filename).skins.find(s=>s.id===row.skin.id),'progress'),false);
+    await controller.setStatus(row,'complete');controller.edit('description','Updated');controller.saveNow();
+    assert.equal(rowStatus(controller.manager.state.packMetadata,repository.paths,controller.manager.selected).label,'Complete');
+    controller.updateSettings('assets','hideLeftArm',false);assert.equal(controller.bridge.visibilityOptions().hideLeftArm,false);
+});
+
+test('Icon/HUD presets save and edit globally, apply defaults in the generator, and protect existing presets on validation errors',async t=>{
+    const {controller,local,nativeRequire,png,asset}=healthySavedPack(t),dialogs=dialogEnvironment(t);
+    let dialog=controller.editPreset('icons');let p=dialog.options.component.data().p;Object.assign(p,{name:'Pistols',angle:25,side:'east',glow:true,iconSize:512});
+    dialog.options.onConfirm();const preset=controller.manager.state.settings.presets.icons[0];assert.ok(preset);
+    await controller.setDefaultPreset('icons',preset.id);
+    dialog=controller.editPreset('icons',preset.id);p=dialog.options.component.data().p;p.name='Sidearms';p.padding=100;assert.equal(dialog.options.onConfirm(),false);assert.equal(controller.manager.state.settings.presets.icons[0].name,'Pistols');
+    p.padding=8;dialog.options.onConfirm();assert.equal(controller.manager.state.settings.presets.icons[0].id,preset.id);
+    const Vue=installedVue();if(Vue){const c=dialog.options.component,view=new Vue({...c,...Vue.compile(c.template)});assert.ok(view._render());view.$destroy();}
+    await controller.select(controller.manager.state.rows[0]);const project={textures:[]};global.Project=project;
+    controller.openModel=async()=>({texture:asset('.png')});controller.nativeAnimations.wait=async()=>({project});
+    controller.imageRenderer=()=>({});controller.imageRaster=()=>({compose(source,state){return {icon:{url:'icon',bytes:png(state.iconSize,state.iconSize)},hud:{url:'hud',bytes:png(384,128)}};}});
+    await controller.openIconGenerator();const generator=dialogs.at(-1),g=generator.options.component.data().g;assert.equal(g.angle,25);assert.equal(g.side,'east');assert.equal(g.preset,preset.id);
+    generator.options.component.methods.savePreset();dialog=dialogs.at(-1);p=dialog.options.component.data().p;p.name='Another';dialog.options.onConfirm();assert.equal(controller.manager.state.settings.presets.icons.length,2);
+    const restarted=new Controller(nativeRequire,local);t.after(()=>restarted.dispose());restarted.start();assert.equal(restarted.manager.state.settings.presets.defaultIcon,preset.id);
+});
+
+test('Export presets apply saved rules and capture selections while removal safely resets their default',async t=>{
+    const {controller,manager,rows,globals}=multipleSkins(t),dialogs=dialogEnvironment(t);
+    await controller.setStatus(rows[0],'complete');let dialog=controller.editPreset('exports'),p=dialog.options.component.data().p;
+    Object.assign(p,{name:'Complete skins',allStatuses:false,statuses:['complete']});dialog.options.onConfirm();const preset=manager.state.settings.presets.exports[0];await controller.setDefaultPreset('exports',preset.id);
+    const Vue=installedVue();if(Vue){const c=dialog.options.component,v=new Vue({...c,...Vue.compile(c.template)});assert.ok(v._render());v.$destroy();}
+    await controller.openExport();const exportDialog=dialogs.at(-1),c=exportDialog.options.component,e=c.data().e;
+    assert.equal(e.selected.length,1);assert.equal(e.preset,preset.id);c.methods.savePreset();dialog=dialogs.at(-1);p=dialog.options.component.data().p;p.name='Current selection';dialog.options.onConfirm();assert.equal(manager.state.settings.presets.exports.length,2);
+    let remove=controller.removePreset('exports',preset.id);globals.prompt.callback(1);assert.equal(await remove,false);assert.equal(manager.state.settings.presets.defaultExport,preset.id);
+    remove=controller.removePreset('exports',preset.id);globals.prompt.callback(0);assert.equal(await remove,true);assert.equal(manager.state.settings.presets.defaultExport,'');
+    assert.equal(manager.state.settings.presets.exports.length,1);
+});
+
+test('Presets edits custom statuses without losing assignments or unsaved skins and refreshes health ordering',async t=>{
+    const {controller,manager,rows,local,nativeRequire}=multipleSkins(t),dialogs=dialogEnvironment(t);
+    let edit=controller.createCustomStatus();Object.assign(edit.options.component.data().status,{name:'Review',color:'#123456',order:'15'});edit.options.onConfirm();
+    const original=manager.state.settings.customStatuses[0];await controller.setStatus(rows[0],original.id);
+    controller.updateSettings('health','skipLowOrder',true);const skipped=controller.healthReport.skipped;
+    manager.select(rows[0]);controller.edit('description','Keep this draft');
+    const before=fs.readFileSync(path.join(manager.repository.paths.pack,'mcpskins_manager.json'),'utf8');
+    const settings=controller.showSettings(),component=settings.options.component;
+    component.methods.editStatus(original.id);edit=dialogs.at(-1);assert.equal(edit.options.title,'Edit Custom Status');
+    const state=edit.options.component.data().status;assert.equal(state.name,'Review');
+    Object.assign(state,{name:'Planned',order:'4',color:'#ABCDEF'});assert.equal(edit.options.onConfirm(),false);assert.match(state.error,/already exists/);
+    assert.equal(manager.state.settings.customStatuses[0].label,'Review');
+    state.name='Ready for Testing';edit.options.onConfirm();
+    const updated=manager.state.settings.customStatuses[0];assert.equal(updated.id,original.id);assert.equal(updated.order,4);assert.equal(updated.color,'#ABCDEF');
+    const {rowStatus}=require('../src/domain/status');
+    assert.equal(rowStatus(manager.state.packMetadata,manager.repository.paths,rows[0],manager.state.settings.customStatuses).label,'Ready for Testing');
+    assert.equal(controller.healthReport.skipped,skipped+1);assert.equal(manager.state.draft.description,'Keep this draft');assert.equal(manager.state.dirty,true);
+    assert.equal(fs.readFileSync(path.join(manager.repository.paths.pack,'mcpskins_manager.json'),'utf8'),before);
+    const restarted=new Controller(nativeRequire,local);t.after(()=>restarted.dispose());restarted.start();assert.equal(restarted.manager.state.settings.customStatuses[0].label,'Ready for Testing');
+    const Vue=installedVue();if(Vue){const view=new Vue({...component,...Vue.compile(component.template)});view.tab='presets';assert.ok(view._render());assert.equal(view.customStatuses[0].id,original.id);view.$destroy();}
+});
+
+test('Presets removal requires confirmation and persists globally while leaving registry edits and pack files intact',async t=>{
+    const {controller,manager,rows,globals,local,nativeRequire}=multipleSkins(t);dialogEnvironment(t);
+    const create=controller.createCustomStatus();Object.assign(create.options.component.data().status,{name:'Review',order:'15',color:'#123456'});create.options.onConfirm();
+    const id=manager.state.settings.customStatuses[0].id;await controller.setStatus(rows[0],id);
+    const metadata=path.join(manager.repository.paths.pack,'mcpskins_manager.json'),before=fs.readFileSync(metadata,'utf8');
+    let pending=controller.removeCustomStatus(id);assert.match(globals.prompt.options.message,/show Unassigned/);globals.prompt.callback(1);assert.equal(await pending,false);assert.equal(manager.state.settings.customStatuses.length,1);
+    pending=controller.removeCustomStatus(id);globals.prompt.callback(0);assert.equal(await pending,true);assert.equal(manager.state.settings.customStatuses.length,0);
+    const {rowStatus}=require('../src/domain/status');assert.equal(rowStatus(manager.state.packMetadata,manager.repository.paths,rows[0],manager.state.settings.customStatuses),null);
+    assert.equal(fs.readFileSync(metadata,'utf8'),before);assert.equal(await controller.removeCustomStatus('planned'),false);
+    const restarted=new Controller(nativeRequire,local);t.after(()=>restarted.dispose());restarted.start();assert.deepEqual(restarted.manager.state.settings.customStatuses,[]);
 });
 
 test('custom status menu and Progress sorting use the same numeric order and render the custom flag',async t=>{

@@ -1,5 +1,7 @@
 'use strict';
 const {validateNamePrefix} = require('../domain/skin');
+const {packSelectionComponent}=require('./pack-selector');
+const {fieldHelp,helpMarker}=require('./field-help');
 
 function message(title, text) {
     Blockbench.showMessageBox({title, message: text, icon: 'info', buttons: ['OK']});
@@ -12,75 +14,83 @@ function confirmUnsaved(options = {}) {
     }, result => resolve(result === 0 ? 'save' : result === 1 ? 'discard' : 'cancel')));
 }
 
-function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {}, createPack = null) {
-    let applying = false;
-    const submit = (values, connection) => {
-        if (applying) return;
-        applying = true;
-        return Promise.resolve(apply(values, connection)).then(ok => { if (ok) dialog.hide(); return ok; })
-            .catch(error => message('Pack not applied', error.message)).finally(() => { applying = false; });
+function packDialog(initial, readPack, apply, recents = [], saveAuthor = () => {}, createPack = null, scanRoot = () => ({packs:[]})) {
+    let applying=false,connection=null,currentAuthor='';
+    const state={root:initial.root || '',packs:[],selectedKey:'',author:'',error:'',warning:'',entries:recents};
+    const report=error=>{state.error=error.message;message('Could not connect',error.message);};
+    const submit=(values,selectedConnection)=>{
+        if(applying)return;
+        applying=true;
+        let result;
+        try {result=apply(values,selectedConnection);}catch(error){report(error);applying=false;return Promise.resolve(false);}
+        return Promise.resolve(result).then(ok=>{if(ok)dialog.hide();return ok;})
+            .catch(error=>{report(error);return false;}).finally(()=>{applying=false;});
     };
-    const dialog = new Dialog('mcpskins_pack', {
-        title: 'MCPSkins Pack', width: 780,
-        buttons: createPack ? ['New Pack', 'Confirm', 'Cancel'] : ['Confirm', 'Cancel'],
-        confirmIndex: createPack ? 1 : 0, cancelIndex: createPack ? 2 : 1,
+    const choose=pack=>{
+        connection=null;state.selectedKey='';state.author='';currentAuthor='';state.error='';state.warning='';
+        if(!pack)return;
+        try {
+            connection=readPack(pack.directory,pack.namespace);
+            state.selectedKey=pack.key;state.author=connection.author || '';currentAuthor=state.author;
+            state.warning=pack.warning || connection.warning || '';
+        }catch(error){report(error);}
+    };
+    const scan=(root,directory='',namespace='')=>{
+        state.root=root;state.packs=[];choose(null);
+        if(!root)return;
+        try {
+            const result=scanRoot(root);state.root=result.root || root;state.packs=result.packs;
+            const preferred=state.packs.find(pack=>pack.directory===directory && (!namespace || pack.namespace===namespace))
+                || state.packs.find(pack=>pack.folder===result.settings?.pack_folder && pack.namespace===result.settings?.pack_namespace) || state.packs[0];
+            choose(preferred);
+        }catch(error){report(error);}
+    };
+    const recent=entry=>{
+        try {
+            const selected=readPack(entry.directory,entry.namespace);
+            dialog.setFormValues({mcpskins_directory:selected.root});
+            scan(selected.root,entry.directory,selected.settings.pack_namespace);
+            return submit({pack_directory:entry.directory,pack_namespace:selected.settings.pack_namespace},selected);
+        }catch(error){report(error);return Promise.resolve(false);}
+    };
+    const create=()=>{if(createPack && state.root)return createPack(submit,state.root);};
+    const author=value=>{
+        const pack=state.packs.find(pack=>pack.key===state.selectedKey);
+        if(!pack || applying)return;
+        state.author=value;if(value===currentAuthor)return;
+        try {
+            const saved=saveAuthor(pack.directory,value,connection);currentAuthor=value;state.error='';
+            for(const entry of [...recents,...state.packs])if(entry.directory===pack.directory)entry.author=saved;
+            if(connection)connection.author=saved;
+        }catch(error){report(error);}
+    };
+    const dialog=new Dialog('mcpskins_pack',{
+        title:'Select Pack',width:780,buttons:['Confirm','Cancel'],confirmIndex:0,cancelIndex:1,
+        part_order:['form','component','lines'],form:{mcpskins_directory:{label:'MCPSkins Directory',type:'folder',value:state.root}},
         onBuild(object) {
-            if (createPack) object.querySelector('.button_bar > button')?.classList.add('mcpskins-new-pack');
+            const label=object.querySelector('label[for="mcpskins_directory"]');
+            if(label && !label.querySelector('.mcpskins-field-help'))label.append(helpMarker(object.ownerDocument,'MCPSkins Directory'));
         },
-        onButton(index) {
-            if (createPack && index === 0) { createPack(submit); return false; }
-        },
-        part_order: ['form', 'component', 'lines'],
-        component: recentPacksComponent(recents, entry => {
-            currentDirectory = entry.directory;
-            currentAuthor = entry.author || '';
-            connection = null;
-            dialog.setFormValues({pack_directory: entry.directory, pack_namespace: entry.namespace, pack_author: currentAuthor});
-            return submit({pack_directory: entry.directory, pack_namespace: entry.namespace}, null);
-        }),
-        form: {
-            pack_directory: {label: 'Pack Directory', type: 'folder', value: initial.directory},
-            pack_namespace: {label: 'Pack Namespace', type: 'text', value: initial.namespace},
-            pack_author: {label: 'Author', type: 'text', value: initial.author || '', description: 'Saved automatically inside the selected pack.'}
-        },
-        onFormChange(values) {
-            if (!values.pack_directory) return;
-            if (values.pack_directory !== currentDirectory) {
-                currentDirectory = values.pack_directory;
-                try {
-                    connection = readPack(currentDirectory);
-                    currentAuthor = connection.author || '';
-                    dialog.setFormValues({pack_namespace: connection.settings.pack_namespace, pack_author: currentAuthor});
-                    if (connection.warning) message('Pack settings', connection.warning + '\nUsing the example namespace default.');
-                } catch (error) { connection = null; message('Could not connect', error.message); }
-                return;
-            }
-            if (typeof values.pack_author !== 'string' || values.pack_author === currentAuthor) return;
-            currentAuthor = values.pack_author;
-            try {
-                const author = saveAuthor(currentDirectory, currentAuthor, connection);
-                for (const entry of recents) if (entry.directory === currentDirectory) entry.author = author;
-            } catch (error) { message('Author not saved', error.message); }
-        },
-        onConfirm(values) {
-            // Returning false keeps the dialog open while the controller resolves dirty edits.
-            submit(values, connection);
+        component:packSelectionComponent(state,{choose,recent,create,author},recentPacksComponent(recents,recent)),
+        onFormChange(values){if(values.mcpskins_directory!==state.root)scan(values.mcpskins_directory || '');},
+        onConfirm(){
+            const pack=state.packs.find(pack=>pack.key===state.selectedKey);
+            if(pack)submit({pack_directory:pack.directory,pack_namespace:pack.namespace},connection);
+            else report(new Error('Choose a pack from the list, or create a new pack.'));
             return false;
         }
     });
-    let currentDirectory = initial.directory;
-    let currentAuthor = initial.author || '';
-    let connection = null;
-    dialog.show();
-    return dialog;
+    if(state.root)scan(state.root,initial.directory,initial.namespace);
+    dialog.show();return dialog;
 }
 
 function recentPacksComponent(entries, select) {
     return {
+        components:{'field-help':fieldHelp},
         data() { return {entries}; },
         methods: {select(entry) { return select(entry); }},
         template: `<section class="mcpskins-recent-packs">
-            <h3>Recent Packs</h3>
+            <h3>Recent Packs <field-help name="Recent Packs"></field-help></h3>
             <div v-if="entries.length" class="mcpskins-recent-scroll"><table>
                 <thead><tr><th>Name</th><th>Author</th><th>Path</th></tr></thead>
                 <tbody><tr v-for="entry in entries" :key="entry.directory" tabindex="0" @click="select(entry)" @keydown.enter.prevent="select(entry)" @keydown.space.prevent="select(entry)" :title="'Open ' + entry.directory">
@@ -97,8 +107,13 @@ function newPackDialog(root, create, cancel = () => {}) {
     const dialog = new Dialog('mcpskins_new_pack', {
         title: 'New MCPSkins Pack', width: 640,
         confirm_text: 'Create Pack',
+        onBuild(object) {
+            for(const [id,name] of [['pack_folder','Folder Name'],['pack_namespace','Namespace'],['pack_title','Pack Name'],['pack_author','New pack author']]) {
+                const label=object.querySelector('label[for="'+id+'"]');
+                if(label && !label.querySelector('.mcpskins-field-help'))label.append(helpMarker(object.ownerDocument,name));
+            }
+        },
         form: {
-            parent_directory: {label: 'Parent Directory', type: 'folder', value: root || '', description: 'Choose your mcpskins directory. The new pack folder will be created inside it.'},
             pack_folder: {label: 'Folder Name', type: 'text', value: '', placeholder: 'my_pack'},
             pack_namespace: {label: 'Namespace', type: 'text', value: 'my_pack'},
             pack_title: {label: 'Pack Name', type: 'text', value: 'Pack Name'},
@@ -108,7 +123,7 @@ function newPackDialog(root, create, cancel = () => {}) {
         onConfirm(values) {
             if (applying) return false;
             applying = true;
-            Promise.resolve().then(() => create(values)).then(ok => { if (ok) dialog.hide(); })
+            Promise.resolve().then(() => create({...values,parent_directory:root})).then(ok => { if (ok) dialog.hide(); })
                 .catch(error => message('Pack not created', error.message)).finally(() => { applying = false; });
             return false;
         }

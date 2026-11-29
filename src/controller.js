@@ -27,13 +27,16 @@ const {CollectionRepository} = require('./storage/collections');
 const {CollectionEditor} = require('./state/collections');
 const {collectionComponent} = require('./ui/collections');
 const {settingsComponent} = require('./ui/settings');
+const {presetEditor}=require('./ui/preset-editor');
+const {savedPreset,iconValues,exportValues,matchesExport,captureExport}=require('./domain/presets');
 const {SETTINGS, settingsFrom} = require('./domain/preferences');
 const {loadPackSettings, savePackSettings} = require('./storage/settings');
+const {detectedNamespace,scanPacks}=require('./storage/pack-browser');
 const {loadPackMetadata, savePackMetadata,metadataFile} = require('./storage/pack-metadata');
 const {newPackPaths, createPack} = require('./storage/new-pack');
 const {RECENT_PACKS, recentPacks, rememberPack} = require('./storage/recent-packs');
 const {atomicJSON, isDirectory} = require('./storage/files');
-const {availableStatuses, sortedStatuses, newCustomStatus, saveStatuses} = require('./domain/status');
+const {availableStatuses, sortedStatuses, newCustomStatus, updatedCustomStatus, saveStatuses} = require('./domain/status');
 const {customStatusComponent} = require('./ui/custom-status');
 const {checkPack} = require('./assets/health');
 const {healthSnapshot, healthSummary, healthIssueKey, applyHealthIgnores} = require('./assets/health-monitor');
@@ -56,10 +59,11 @@ class Controller {
     constructor(nativeRequire, storage = localStorage, options = {}) {
         this.manager = new Manager();
         this.updates = new UpdateChecker(VERSION, options);
+        this.updateOptions=options;
         this.nativeAnimations = new NativeAnimations(); this.animations = new Map(); this.raster = options.raster || null;
         this.imageRenderer=options.imageRenderer || renderSkin;this.imageRaster=options.imageRaster || iconRaster;
         this.desktop = new Desktop(nativeRequire);
-        this.bridge = new BlockbenchBridge(this.desktop.path);
+        this.bridge = new BlockbenchBridge(this.desktop.path,()=>this.manager.state.settings.assets);
         this.storage = storage;
         this.timer = null;
         this.healthTimer = null; this.healthPoll = null; this.healthRepository = null; this.healthStamp = null; this.healthReport = null;
@@ -89,7 +93,6 @@ class Controller {
         }
     }
     start() {
-        this.checkForUpdates();
         if (!this.healthPoll) {
             this.healthPoll = setInterval(() => { this.updateHealth(); this.updateLODStatus(); this.animations.forEach(session => session.poll()); this.nativeAnimations.poll(); }, 3000);
             if (this.healthPoll && typeof this.healthPoll.unref === 'function') this.healthPoll.unref();
@@ -101,6 +104,7 @@ class Controller {
         if (!storedSettings && preferences && (preferences.theme === 'Blockbench' || Object.hasOwn(THEMES,preferences.theme))) settings.appearance.theme = preferences.theme;
         this.manager.state.settings = settings;
         this.manager.state.theme = settings.appearance.theme;
+        this.checkForUpdates();
         if (!preferences) return;
         if (!preferences.root) return;
         try {
@@ -122,8 +126,9 @@ class Controller {
         }
     }
     async checkForUpdates() {
-        const update = await this.updates.check();
-        if (!this.disposed) this.manager.state.update = update;
+        if(!this.manager.state.settings.general.updateNotifications || this.disposed)return null;
+        const checker=this.updates,update = await checker.check();
+        if (!this.disposed && this.updates===checker && this.manager.state.settings.general.updateNotifications) this.manager.state.update = update;
         return update;
     }
     openUpdate() {
@@ -169,10 +174,17 @@ class Controller {
         const connection = this.desktop.connect(root);
         return {...connection, ...loadPackSettings(connection.fs, this.desktop.path, connection.root)};
     }
-    readPackDirectory(directory) {
+    scanPackRoot(root) {
+        const connection=this.readRoot(root);
+        return {...connection,packs:scanPacks(connection.fs,this.desktop.path,connection.root)};
+    }
+    readPackDirectory(directory, namespace = '') {
         const selected = packDirectorySelection(this.desktop.path, directory);
         const connection = this.readRoot(selected.root);
         if (!isDirectory(connection.fs, selected.directory)) throw new Error('The selected pack directory does not exist.');
+        const recent=recentPacks(this.desktop.path,this.getStored(RECENT_PACKS)).find(entry=>this.desktop.path.relative(entry.directory,selected.directory)==='');
+        const preferred=namespace || recent?.namespace || (connection.settings.pack_folder===selected.folder?connection.settings.pack_namespace:'');
+        connection.settings={pack_folder:selected.folder,pack_namespace:detectedNamespace(connection.fs,this.desktop.path,selected.directory,preferred)};
         let author = '';
         try {
             const paths = new PackPaths(this.desktop.path, selected.root, selected.folder, connection.settings.pack_namespace);
@@ -319,6 +331,13 @@ class Controller {
             const repository=this.manager.repository,metadata=loadPackMetadata(repository.fs,repository.paths);
             const inventory=exportInventory(repository.fs,repository.paths,metadata,this.manager.state.settings.customStatuses);
             const selection=new ExportSelection(inventory,metadata),state=selection.state;
+            const applyPreset=id=>{
+                const preset=this.manager.state.settings.presets.exports.find(p=>p.id===id);
+                state.preset=preset?.id || '';
+                state.selected=inventory.rows.filter(row=>!preset || matchesExport(preset,inventory,row)).map(row=>row.key);
+                state.notice=preset && !state.selected.length?'No skins match this preset.':'';
+            };
+            state.preset='';applyPreset(this.manager.state.settings.presets.defaultExport);
             let canceled=false;
             const cancel=()=>{canceled=true;};this.cancelPackExport=cancel;
             const exportPack=async full=>{
@@ -354,7 +373,8 @@ class Controller {
                 finally {state.busy=false;state.progress='';}
             };
             const close=()=>{cancel();dialog.hide();return false;};
-            const dialog=new Dialog('mcpskins_export',{title:'Export Pack',width:1000,buttons:[],component:exportComponent(selection,exportPack),onConfirm:close,onCancel:close});
+            const dialog=new Dialog('mcpskins_export',{title:'Export Pack',width:1000,buttons:[],component:exportComponent(selection,exportPack,this.manager.state,
+                {preset:applyPreset,savePreset:()=>this.editPreset('exports',null,captureExport(selection),preset=>applyPreset(preset.id))}),onConfirm:close,onCancel:close});
             this.dialogs.add(dialog);dialog.show();return dialog;
         });
     }
@@ -449,13 +469,14 @@ class Controller {
         this.removeDialog('mcpskins_pack');
         const s = this.manager.state;
         this.rememberRecentPack();
-        const dialog = packDialog({directory: s.root ? this.desktop.path.join(s.root, s.folder) : '', namespace: s.namespace, author: typeof s.packMetadata.author === 'string' ? s.packMetadata.author : ''}, directory => this.readPackDirectory(directory),
+        const dialog = packDialog({root:s.root,directory: s.root ? this.desktop.path.join(s.root, s.folder) : '', namespace: s.namespace}, (directory,namespace) => this.readPackDirectory(directory,namespace),
             async (values, connection) => {
                 const {root, folder, directory} = packDirectorySelection(this.desktop.path, values.pack_directory);
                 const namespace = String(values.pack_namespace || '').trim().toLowerCase();
                 if (!validComponent(namespace)) throw new Error('Pack Namespace must be a single folder component.');
                 const paths = values.create_pack ? newPackPaths(this.desktop.path, root, folder, namespace) : new PackPaths(this.desktop.path, root, folder, namespace);
                 connection = values.create_pack ? this.desktop.connect(root) : connection && connection.packDirectory === directory ? connection : this.readPackDirectory(directory);
+                if(!values.create_pack && !isDirectory(connection.fs,directory))throw new Error('The selected pack directory does not exist. Reopen Select Pack to refresh the list.');
                 const switching = !s.ready || paths.root !== s.root || folder !== s.folder || namespace !== s.namespace;
                 const apply = () => {
                     if (values.create_pack) createPack(connection.fs, paths, values);
@@ -480,15 +501,15 @@ class Controller {
                 if (switching) return this.transition(apply);
                 apply();
                 return true;
-            }, recentPacks(this.desktop.path, this.getStored(RECENT_PACKS)), (directory, author, connection) => this.savePackAuthor(directory, author, connection), submit => {
+            }, recentPacks(this.desktop.path, this.getStored(RECENT_PACKS)), (directory, author, connection) => this.savePackAuthor(directory, author, connection), (submit,root) => {
                 this.removeDialog('mcpskins_new_pack');
-                const createDialog = newPackDialog(s.root, values => {
+                const createDialog = newPackDialog(root || s.root, values => {
                     const paths = newPackPaths(this.desktop.path, values.parent_directory, values.pack_folder, values.pack_namespace);
                     return submit({...values, pack_directory: paths.pack, pack_namespace: paths.namespace, create_pack: true}, null);
                 }, () => { if (!this.disposed) dialog.show(); });
                 this.dialogs.add(createDialog);
                 return createDialog;
-            });
+            }, root=>this.scanPackRoot(root));
         this.dialogs.add(dialog);
     }
     edit(key, value) {
@@ -545,6 +566,10 @@ class Controller {
         const settings = this.manager.state.settings;
         this.manager.state.settings = settingsFrom({...settings,[section]:{...settings[section],[key]:value}});
         this.persist(SETTINGS,this.manager.state.settings);
+        if(section==='general' && key==='updateNotifications') {
+            if(!this.manager.state.settings.general.updateNotifications){this.updates.dispose();this.manager.state.update=null;}
+            else {if(this.updates.disposed)this.updates=new UpdateChecker(VERSION,this.updateOptions);this.checkForUpdates();}
+        }
         if (section === 'health') {
             this.healthStamp = null;
             if (this.manager.state.settings.health.live) this.updateHealth(true);
@@ -563,6 +588,8 @@ class Controller {
             this.manager.state.theme = settings.appearance.theme;
             this.persist(SETTINGS,settings);
             this.persist(PREFERENCES,{root:this.manager.state.root,theme:settings.appearance.theme});
+            if(this.updates.disposed)this.updates=new UpdateChecker(VERSION,this.updateOptions);
+            this.checkForUpdates();
             this.healthStamp = null;
             this.updateHealth(true);
             return true;
@@ -572,7 +599,9 @@ class Controller {
         if (this.disposed) return;
         this.removeDialog('mcpskins_settings');
         const dialog = new Dialog('mcpskins_settings', {title:'Settings',width:760,buttons:[],
-            component:settingsComponent(this.manager.state,(section,key,value) => this.updateSettings(section,key,value),url => { if (!this.disposed) Blockbench.openLink(url); },() => this.factoryReset(),() => dialog.hide())});
+            component:settingsComponent(this.manager.state,(section,key,value) => this.updateSettings(section,key,value),url => { if (!this.disposed) Blockbench.openLink(url); },() => this.factoryReset(),() => dialog.hide(),
+                {create:()=>this.createCustomStatus(),edit:id=>this.createCustomStatus(id),remove:id=>this.removeCustomStatus(id)},
+                {edit:(kind,id)=>this.editPreset(kind,id),remove:(kind,id)=>this.removePreset(kind,id),default:(kind,id)=>this.setDefaultPreset(kind,id)})});
         this.dialogs.add(dialog); dialog.show(); return dialog;
     }
     showShortcuts() {
@@ -609,7 +638,14 @@ class Controller {
         return true;
     }
     saveNow() {
+        const isNew=this.manager.selection.length<=1 && !this.manager.selected;
+        const progress=this.manager.state.draft.progress ?? this.manager.state.settings.defaults.progress;
         const result = this.manager.save();
+        if(isNew && progress && Object.hasOwn(availableStatuses(this.manager.state.settings.customStatuses),progress) && this.manager.selected) {
+            const repository=this.manager.repository;
+            this.manager.state.packMetadata=saveStatuses(repository.fs,repository.paths,[this.manager.selected],progress,this.manager.state.settings.customStatuses);
+            if(this.manager.state.settings.health.live)this.updateHealth(true);
+        }
         this.manager.state.notice = '';
         this.remember();
         this.updatePreviews();
@@ -889,8 +925,9 @@ class Controller {
                 const loaded=await this.nativeAnimations.wait(files.texture,(a,b)=>this.bridge.same(a,b));
                 if(!loaded || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) return;
                 const project=loaded.project,raster=this.imageRaster();
-                const state={id:selection.id,side:'west',iconSize:256,hudHeight:128,angle:45,padding:6,glow:false,strength:35,flip:false,
-                    color:defaultColor(draft.rarity,this.manager.state.rarities),saveIcon:true,saveHud:true,icon:'',hud:'',busy:false,error:'',status:''};
+                const initialPreset=this.manager.state.settings.presets.icons.find(p=>p.id===this.manager.state.settings.presets.defaultIcon);
+                const state={...iconValues(initialPreset || {}),preset:initialPreset?.id || '',id:selection.id,
+                    color:defaultColor(draft.rarity,this.manager.state.rarities),icon:'',hud:'',busy:false,error:'',status:''};
                 let source,images,timer,closed=false;
                 const valid=()=>{
                     if(closed || this.disposed || this.manager.repository!==repository || this.manager.selected!==selected) throw new Error('Reopen the generator for the selected skin.');
@@ -906,6 +943,11 @@ class Controller {
                         if(this.nativeAnimations.get('Project')!==project) throw new Error('Select this skin\'s model tab before refreshing the render.');
                         source=this.imageRenderer(project,state.side);compose();
                     } catch(error) {images=null;state.error=error.message;}
+                };
+                const applyPreset=id=>{
+                    if(state.busy)return;
+                    const preset=this.manager.state.settings.presets.icons.find(p=>p.id===id);
+                    Object.assign(state,iconValues(preset || {}),{preset:preset?.id || ''});refresh();
                 };
                 const canWrite=plan=>{
                     valid();
@@ -939,12 +981,13 @@ class Controller {
                 const close=()=>{if(state.busy)return false;closed=true;clearTimeout(timer);source=null;images=null;this.dialogs.delete(dialog);};
                 this.removeDialog('mcpskins_icon_generator');
                 const dialog=new Dialog('mcpskins_icon_generator',{title:'Generate Icons / HUD',width:800,buttons:['Close'],confirmIndex:0,cancelIndex:0,onConfirm:close,onCancel:close,
-                    component:iconGeneratorComponent(state,{refresh,save,edit:(key,value)=>{
+                    component:iconGeneratorComponent(state,{refresh,save,preset:applyPreset,
+                        savePreset:()=>{if(!state.busy && compose())this.editPreset('icons',null,state,preset=>applyPreset(preset.id));},edit:(key,value)=>{
                         if(state.busy)return;
-                        state[key]=value;state.status='';
+                        state[key]=value;state.status='';state.preset='';
                         if(key==='side') refresh();
                         else if(key!=='saveIcon' && key!=='saveHud') {clearTimeout(timer);timer=setTimeout(()=>{if(!closed && !this.disposed)compose();},120);}
-                    }})});
+                    }},this.manager.state)});
                 this.dialogs.add(dialog);refresh();dialog.show();return dialog;
             } finally {this.manager.state.iconGenerating=false;}
         });
@@ -1035,20 +1078,83 @@ class Controller {
             Blockbench.showQuickMessage(`${rows.length} skin${rows.length === 1 ? '' : 's'}: ${status === null ? 'Unassigned' : availableStatuses(custom)[status].label}`, 2500);
         });
     }
-    createCustomStatus() {
+    storePresets(presets) {
+        const settings=settingsFrom({...this.manager.state.settings,presets});
+        this.storage.setItem(SETTINGS,JSON.stringify(settings));this.manager.state.settings=settings;
+    }
+    setDefaultPreset(kind,id) {
+        return this.run(()=>{
+            if(!['icons','exports'].includes(kind) || this.disposed)return;
+            const presets=this.manager.state.settings.presets;
+            if(id && !presets[kind].some(p=>p.id===id))throw new Error('Choose an available preset.');
+            this.storePresets({...presets,[kind==='icons'?'defaultIcon':'defaultExport']:id});
+        });
+    }
+    removePreset(kind,id) {
+        return this.run(async()=>{
+            if(!['icons','exports'].includes(kind) || this.disposed)return false;
+            const preset=this.manager.state.settings.presets[kind].find(p=>p.id===id);if(!preset)return false;
+            const answer=await new Promise(resolve=>Blockbench.showMessageBox({title:'Remove Preset',message:'Remove "'+preset.name+'"?',buttons:['Remove','Cancel'],confirm:0,cancel:1},resolve));
+            if(answer!==0 || this.disposed)return false;
+            const current=this.manager.state.settings.presets;this.storePresets({...current,[kind]:current[kind].filter(p=>p.id!==id)});return true;
+        });
+    }
+    editPreset(kind,id=null,initial={},saved=()=>{}) {
+        if(this.disposed || !['icons','exports'].includes(kind))return;
+        const existing=id?this.manager.state.settings.presets[kind].find(p=>p.id===id):null;if(id && !existing)return;
+        this.removeDialog('mcpskins_preset_editor');
+        const values=existing || initial;
+        const state={...(kind==='icons'?iconValues(values):exportValues(values)),name:existing?.name || '',error:'',clearIndividuals:false};
+        if(kind==='exports')state.collectionsText=state.collections.map(name=>name || '(No collection)').join('\n');
+        const statuses=sortedStatuses(this.manager.state.settings.customStatuses);
+        if(kind==='exports')for(const statusId of state.statuses)if(!statuses.some(s=>(s.id || '')===statusId))statuses.push({id:statusId,label:'Unavailable status ('+statusId+')'});
+        const dialog=new Dialog('mcpskins_preset_editor',{title:(id?'Edit ':'New ')+(kind==='icons'?'Icon / HUD Preset':'Export Preset'),width:650,buttons:['Cancel','Save'],confirmIndex:1,cancelIndex:0,
+            component:presetEditor(state,kind,statuses),onConfirm:()=>{
+                try {
+                    if(this.disposed)return false;
+                    const current=this.manager.state.settings.presets;
+                    const values={...state};
+                    if(kind==='exports') {
+                        values.collections=state.collectionsText.split(/\r?\n/).map(v=>v.trim()).filter(Boolean).map(v=>v==='(No collection)'?'':v);
+                        if(state.clearIndividuals){values.include=[];values.exclude=[];}
+                    }
+                    const preset=savedPreset(kind,values,current[kind],id);
+                    this.storePresets({...current,[kind]:id?current[kind].map(p=>p.id===id?preset:p):[...current[kind],preset]});
+                    saved(preset);dialog.hide();
+                }catch(error){state.error=error.message;return false;}
+            }});
+        this.dialogs.add(dialog);dialog.show();return dialog;
+    }
+    saveCustomStatuses(customStatuses) {
+        const settings=settingsFrom({...this.manager.state.settings,customStatuses});
+        this.storage.setItem(SETTINGS,JSON.stringify(settings));
+        this.manager.state.settings=settings;this.healthStamp=null;
+        if(settings.health.live)this.updateHealth(true);
+    }
+    removeCustomStatus(id) {
+        return this.run(async()=>{
+            const status=this.manager.state.settings.customStatuses.find(status=>status.id===id);
+            if(this.disposed || !status)return false;
+            const answer=await new Promise(resolve=>Blockbench.showMessageBox({title:'Remove Custom Status',message:'Remove "'+status.label+'" from all status menus? Skins using this status will show Unassigned.',buttons:['Remove','Cancel'],confirm:0,cancel:1},resolve));
+            if(answer!==0 || this.disposed)return false;
+            this.saveCustomStatuses(this.manager.state.settings.customStatuses.filter(status=>status.id!==id));
+            return true;
+        });
+    }
+    createCustomStatus(id=null) {
         if(this.disposed) return;
+        const existing=id ? this.manager.state.settings.customStatuses.find(status=>status.id===id) : null;
+        if(id && !existing)return;
         this.removeDialog('mcpskins_custom_status');
-        const state={name:'',order:'15',color:'#6DA9E4',error:''};
-        const dialog=new Dialog('mcpskins_custom_status',{title:'Custom Status',width:440,buttons:['Cancel','Done'],confirmIndex:1,cancelIndex:0,
+        const state={name:existing?.label || '',order:String(existing?.order ?? 15),color:existing?.color || '#6DA9E4',error:''};
+        const dialog=new Dialog('mcpskins_custom_status',{title:existing?'Edit Custom Status':'Custom Status',width:440,buttons:['Cancel','Done'],confirmIndex:1,cancelIndex:0,
             component:customStatusComponent(state),onConfirm:()=>{
                 try {
                     if(this.disposed) return false;
                     const current=this.manager.state.settings;
-                    const status=newCustomStatus(state,current.customStatuses);
-                    const settings=settingsFrom({...current,customStatuses:[...current.customStatuses,status]});
-                    this.storage.setItem(SETTINGS,JSON.stringify(settings));
-                    this.manager.state.settings=settings;
-                    Blockbench.showQuickMessage('Custom status added',2500);
+                    const status=id?updatedCustomStatus(id,state,current.customStatuses):newCustomStatus(state,current.customStatuses);
+                    this.saveCustomStatuses(id?current.customStatuses.map(entry=>entry.id===id?status:entry):[...current.customStatuses,status]);
+                    Blockbench.showQuickMessage(id?'Custom status updated':'Custom status added',2500);
                     dialog.hide();
                 } catch(error) {state.error=error.message;return false;}
             }});

@@ -1,5 +1,17 @@
 # MCPSkins Manager
 
+## 1.2.4
+
+- Reworked how file system is handled. Now set the path in `Select Pack` to your MCPSkins directory. Detects and populates list based on existing packs. Press `New Pack` in pack selection list to create a new pack.
+
+- Updated and refreshed Neo, Soft, Frutiger Aero, and Dark themes.
+- Added more tooltips
+- Added settings & defaults for the following:
+    - Update checker
+    - Default and custom statuses
+    - Auto hiding arms/magazine when opening model
+    - HUD/Icon defaults
+
 ## 1.2.3
 
 ### Major Changes

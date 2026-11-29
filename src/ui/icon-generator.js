@@ -1,8 +1,9 @@
 'use strict';
-function iconGeneratorComponent(state,actions) {
-    return {data(){return {g:state};},methods:{edit(key,event){actions.edit(key,event.target.type==='checkbox'?event.target.checked:event.target.value);},refresh(){actions.refresh();},save(){actions.save();}},
+function iconGeneratorComponent(state,actions,preferences=null) {
+    return {data(){return {g:state,preferences};},computed:{presets(){return this.preferences?.settings.presets.icons || [];}},methods:{edit(key,event){actions.edit(key,event.target.type==='checkbox'?event.target.checked:event.target.value);},refresh(){actions.refresh();},save(){actions.save();},preset(event){actions.preset?.(event.target.value);},savePreset(){actions.savePreset?.();}},
         template:`<section class="mcpskins-image-generator">
             <p>Render the skin's current pose and texture frame. Painting in the open model is included.</p>
+            <div class="mcpskins-preset-toolbar"><label>Preset<select :value="g.preset || ''" :disabled="g.busy" @change="preset"><option value="">Built-in / Custom</option><option v-for="preset in presets" :key="preset.id" :value="preset.id">{{preset.name}}</option></select></label><button type="button" :disabled="g.busy" @click="savePreset">Save as Preset</button></div>
             <div class="mcpskins-generator-controls">
                 <label>View<select :value="g.side" @change="edit('side',$event)" :disabled="g.busy"><option value="west">West</option><option value="east">East</option></select></label>
                 <label>Icon size<select :value="g.iconSize" @change="edit('iconSize',$event)"><option v-for="n in [128,256,512,1024]" :value="n">{{n}} × {{n}}</option></select></label>
