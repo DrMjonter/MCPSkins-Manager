@@ -1,4 +1,4 @@
-# MCPSkins Manager v1.2.4
+# MCPSkins Manager v1.2.5
 
 A Blockbench plugin for creating and managing MCPSkins packs. Made to make skin creation a less tedious and annoying process, with less digging through folders and editing JSON by hand.
 
@@ -110,6 +110,12 @@ Skins with status order 5 or lower, including Planned and Unassigned, are skippe
 Click it to open the report. It checks saved registries, textures, geometry when present, animation metadata, and Collection Cases definitions. Missing optional geometry is fine, and HUD or icon aspect ratios do not produce warnings. Missing optional HUD or icon files can still appear as warnings. Individual findings can be ignored, then restored later under **Ignored findings**. Pack titles, authors, progress flags, and ignored findings are stored in `mcpskins_manager.json` inside the pack.
 
 ## Exporting packs
+
+To share one skin on a community website, right-click it and choose **Export Skin**. This creates a ZIP with `mcpskins-skin.json`, the saved skin metadata, textures, relevant models, and supporting definitions. Pack and skin authors stay separate. Editing models are marked as references so they do not accidentally enable custom geometry in game. Save painted textures and models before exporting.
+
+For multiple skins, use **Export Each** in the Export Pack menu. After confirmation, each selected skin gets its own upload ZIP in `mcpskins/Packed/skins`, ready for the community gallery at mcpworkshop.cc. Existing exports are kept.
+
+This upload format needs a website importer; it is not a runtime pack by itself. See the [skin upload format](docs/skin-upload-format.md) and [manifest schema](docs/skin-upload-v1.schema.json) for integration details. Referenced variants are listed as dependencies rather than bundled automatically.
 
 Click **Export...** to make a ZIP. Use the collection and status checkboxes to include or exclude groups, then adjust individual skins in the list. Mixed checkboxes mean only some skins in that group are selected.
 

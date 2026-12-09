@@ -12,7 +12,7 @@ function exportComponent(selection,exportPack,preferences=null,actions={}) {
             mixed(rows){return rows.some(row=>this.e.selected.includes(row.key)) && !this.checked(rows);},
             toggleGroup(rows,event){this.e.preset='';selection.toggle(rows,event.target.checked);},all(value){this.e.preset='';selection.all(value);},
             preset(event){actions.preset?.(event.target.value);},savePreset(){actions.savePreset?.();},
-            version(event){selection.version(event.target.value);},exportPack(full){return exportPack(full);}
+            version(event){selection.version(event.target.value);},exportPack(full){return exportPack(full);},exportEach(){return actions.exportEach?.();}
         },
         template:`<section class="mcpskins-export">
             <p>Exports saved files. Save painted textures and models in Blockbench before exporting.</p>
@@ -28,7 +28,7 @@ function exportComponent(selection,exportPack,preferences=null,actions={}) {
             <p class="mcpskins-export-note"><strong>Export Pack</strong> includes selected skins and runtime files from assets/ and data/, including Collection Cases metadata. Editing models, frame workspaces, and unused images are omitted. Links to excluded variants are removed in the exported copy.</p>
             <p class="mcpskins-export-note"><strong>Export Full</strong> backs up the entire pack, including all skins and project files, regardless of the selection above.</p>
             <p v-if="e.error" class="mcpskins-health-error" role="alert">{{e.error}}</p><p v-if="e.progress || e.notice" role="status">{{e.progress || e.notice}}</p>
-            <div class="mcpskins-export-actions"><button type="button" :disabled="e.busy" @click="exportPack(true)">Export Full</button><button type="button" :disabled="e.busy || !e.selected.length || !!inventory.errors.length" @click="exportPack(false)">Export Pack</button></div>
+            <div class="mcpskins-export-actions"><button type="button" title="Used for the community gallery (mcpworkshop.cc)." :disabled="e.busy || !e.selected.length" @click="exportEach">Export Each</button><button type="button" :disabled="e.busy" @click="exportPack(true)">Export Full</button><button type="button" :disabled="e.busy || !e.selected.length || !!inventory.errors.length" @click="exportPack(false)">Export Pack</button></div>
         </section>`
     };
 }

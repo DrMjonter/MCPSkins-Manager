@@ -1,5 +1,11 @@
 # MCPSkins Manager
 
+## 1.2.5
+
+- Added Export Skin for community uploads, including a versioned metadata manifest, related assets, author credits, and manager information.
+- Added Export Each to save selected skins as individual community gallery uploads.
+- Kept batch exports responsive and added progress feedback, skipped-skin reports, and protection for existing exports.
+
 ## 1.2.4
 
 - Reworked how file system is handled. Now set the path in `Select Pack` to your MCPSkins directory. Detects and populates list based on existing packs. Press `New Pack` in pack selection list to create a new pack.

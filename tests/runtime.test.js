@@ -2462,13 +2462,86 @@ test('skin context menu uses the requested order and deletion confirmation suppo
     const {controller,globals,asset,repository}=healthySavedPack(t);const row=controller.manager.state.rows[0];
     const previous=global.Menu;let entries;global.Menu=class{constructor(items){entries=items;}open(){}};
     t.after(()=>{if(previous===undefined)delete global.Menu;else global.Menu=previous;});
-    controller.context(row,{});assert.deepEqual(entries.map(item=>item.name),['Duplicate Skin','Status','Open File','Reveal in File Explorer','Delete Skin']);
-    let pending=entries[4].click();assert.deepEqual(globals.prompt.options.buttons,['Full Delete','Delete Entry','Cancel']);assert.equal(globals.prompt.options.cancel,2);
+    controller.context(row,{});assert.deepEqual(entries.map(item=>item.name),['Duplicate Skin','Status','Export Skin','Open File','Reveal in File Explorer','Delete Skin']);
+    let pending=entries.find(item=>item.name==='Delete Skin').click();assert.deepEqual(globals.prompt.options.buttons,['Full Delete','Delete Entry','Cancel']);assert.equal(globals.prompt.options.cancel,2);
     assert.ok(globals.prompt.options.message.includes('Full Delete removes all related files, including textures and icons.'));
     assert.ok(globals.prompt.options.message.includes('Delete Entry only removes skin registry entry.'));
     globals.prompt.callback(2);await pending;assert.equal(controller.manager.state.rows.length,1);assert.equal(fs.existsSync(asset('.png')),true);
-    pending=entries[4].click();globals.prompt.callback(1);await pending;
+    pending=entries.find(item=>item.name==='Delete Skin').click();globals.prompt.callback(1);await pending;
     assert.equal(controller.manager.state.rows.length,0);assert.equal(fs.existsSync(asset('.png')),true);assert.deepEqual(JSON.parse(fs.readFileSync(row.filename,'utf8')).skins,[]);
+});
+
+test('Export Skin exports only the clicked skin with a website manifest and rejects unsaved texture edits',async t=>{
+    const {controller,globals,asset,root,repository}=healthySavedPack(t),row=controller.manager.state.rows[0];
+    let exported;globals.Blockbench.export=(options,done)=>{exported=options;done();};
+    ModelProject.all.push({textures:[{path:asset('.png'),saved:false}]});await controller.exportSkin(row);assert.equal(exported,undefined);assert.match(globals.prompt.options.message,/Save this skin/);
+    ModelProject.all.length=0;
+    const file=path.join(root,'upload.zip');await controller.exportSkin(row);assert.ok(exported);assert.equal(exported.resource_id,'mcpskins_skin_export');assert.equal(path.dirname(exported.startpath),path.join(root,'Packed'));assert.equal(fs.existsSync(path.join(root,'Packed')),true);
+    fs.writeFileSync(file,new Uint8Array(exported.content));const {ZipPack,ArchiveCache}=require('../src/gunpacks/archive'),zip=new ZipPack(new ArchiveCache(fs),file,require('node:zlib').inflateRawSync);
+    const manifest=JSON.parse(zip.read('mcpskins-skin.json'));assert.equal(manifest.skin.id,row.skin.id);assert.equal(manifest.dependencies.weapon.id,'tacz:ai_awp');assert.equal(manifest.registry.namespace,'example');
+    assert.ok(zip.read(repository.paths.path.relative(repository.paths.pack,asset('.png')).replace(/\\/g,'/')));assert.equal(controller.skinExporting,false);
+});
+
+test('Export Each confirms the selection, writes separate gallery ZIPs and preserves previous exports',async t=>{
+    const {controller,globals,asset,repository,root}=healthySavedPack(t),dialogs=dialogEnvironment(t);
+    const row=controller.manager.state.rows[0],data=JSON.parse(fs.readFileSync(row.filename,'utf8'));
+    data.skins.push({...data.skins[0],id:'second_skin',name:'AWM | Second'});
+    fs.writeFileSync(row.filename,JSON.stringify(data));fs.copyFileSync(asset('.png'),path.join(path.dirname(asset('.png')),'second_skin.png'));
+    controller.manager.reload();await controller.openExport();
+    const component=dialogs.at(-1).options.component,state=component.data().e,output=path.join(root,'Packed','skins');
+    assert.match(component.template,/title="Used for the community gallery \(mcpworkshop.cc\)\."/);
+    let pending=component.methods.exportEach();assert.match(globals.prompt.options.message,/2 selected skin/);
+    assert.equal(state.busy,true);globals.prompt.callback(1);await pending;assert.equal(fs.existsSync(output),false);
+    // Search only affects the displayed rows; every selected skin still exports.
+    state.search='Second';pending=component.methods.exportEach();globals.prompt.callback(0);await pending;
+    assert.equal(state.error,'');assert.equal(state.busy,false);assert.match(state.notice,/Exported 2/);
+    const files=fs.readdirSync(output);assert.equal(files.length,2);
+    const {ZipPack,ArchiveCache}=require('../src/gunpacks/archive');
+    const ids=files.map(file=>JSON.parse(new ZipPack(new ArchiveCache(fs),path.join(output,file),require('node:zlib').inflateRawSync).read('mcpskins-skin.json')).skin.id);
+    assert.deepEqual(ids.sort(),[row.skin.id,'second_skin'].sort());
+    const original=fs.readFileSync(path.join(output,files[0]));
+    state.selected=[state.selected[0]];pending=component.methods.exportEach();globals.prompt.callback(0);await pending;
+    assert.equal(fs.readdirSync(output).length,3);assert.deepEqual(fs.readFileSync(path.join(output,files[0])),original);
+    assert.equal(JSON.parse(fs.readFileSync(row.filename,'utf8')).skins.length,2);
+});
+
+test('Export Each skips missing textures, reports the skin and yields during preparation so closing stops the batch',async t=>{
+    const {controller,globals,asset,repository,root}=healthySavedPack(t),dialogs=dialogEnvironment(t);
+    const row=controller.manager.state.rows[0],data=JSON.parse(fs.readFileSync(row.filename,'utf8'));
+    data.skins.unshift({...data.skins[0],id:'missing_skin',name:'AWM | Missing'});
+    fs.writeFileSync(row.filename,JSON.stringify(data));controller.manager.reload();
+    await controller.openExport();let dialog=dialogs.at(-1),component=dialog.options.component,state=component.data().e;
+    const output=path.join(root,'Packed','skins');let pending=component.methods.exportEach();globals.prompt.callback(0);await pending;
+    assert.equal(fs.readdirSync(output).length,1);assert.match(state.notice,/Exported 1/);assert.match(state.error,/AWM \| Missing:.*texture is missing/);
+    assert.ok(fs.existsSync(asset('.png')));
+    await controller.openExport();dialog=dialogs.at(-1);component=dialog.options.component;
+    pending=component.methods.exportEach();globals.prompt.callback(0);
+    // The first preparation yield must allow canceling before any more ZIPs are written.
+    setTimeout(()=>dialog.options.onCancel(),0);await pending;
+    assert.equal(fs.readdirSync(output).length,1);assert.equal(component.data().e.busy,false);
+});
+
+test('Export Each rejects unsaved assets and changed registries and stops after its window closes',async t=>{
+    const {controller,globals,asset,root}=healthySavedPack(t),dialogs=dialogEnvironment(t);
+    await controller.openExport();let dialog=dialogs.at(-1),component=dialog.options.component,state=component.data().e;
+    ModelProject.all.push({textures:[{path:asset('.png'),saved:false}]});
+    let pending=component.methods.exportEach();globals.prompt.callback(0);await pending;
+    assert.match(state.error,/Save this skin/);assert.equal(fs.existsSync(path.join(root,'Packed','skins')),false);
+    ModelProject.all.length=0;pending=component.methods.exportEach();dialog.options.onCancel();globals.prompt.callback(0);await pending;
+    assert.equal(fs.existsSync(path.join(root,'Packed','skins')),false);
+    await controller.openExport();component=dialogs.at(-1).options.component;state=component.data().e;
+    const row=controller.manager.state.rows[0],data=JSON.parse(fs.readFileSync(row.filename,'utf8'));data.skins[0].description='Changed externally';fs.writeFileSync(row.filename,JSON.stringify(data));
+    pending=component.methods.exportEach();globals.prompt.callback(0);await pending;
+    assert.match(state.error,/registries changed/);assert.equal(fs.existsSync(path.join(root,'Packed','skins')),false);
+});
+
+test('Export Skin Save and Continue follows a renamed skin and Cancel leaves the upload uncreated',async t=>{
+    const {controller,globals,asset}=healthySavedPack(t),row=controller.manager.state.rows[0];await controller.select(row);
+    let exported;globals.Blockbench.export=options=>{exported=options;};controller.edit('description','New description');
+    let pending=controller.exportSkin(row);globals.prompt.callback(2);await pending;assert.equal(exported,undefined);assert.equal(controller.manager.state.dirty,true);
+    controller.edit('id','renamed_upload');fs.copyFileSync(asset('.png'),path.join(path.dirname(asset('.png')),'renamed_upload.png'));
+    pending=controller.exportSkin(row);globals.prompt.callback(0);await pending;assert.ok(exported);assert.equal(controller.manager.state.dirty,false);
+    assert.equal(exported.name,'MCPSkin_renamed_upload.zip');
 });
 
 test('Full Delete protects open projects and stops animation sessions from recreating deleted files',async t=>{

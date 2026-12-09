@@ -107,11 +107,12 @@ const {animationComponent} = require("src/ui/animation.js");
 const {NativeAnimations,saveNativeMetadata} = require("src/integration/native-animation.js");
 const {UpdateChecker} = require("src/integration/updates.js");
 const {PackPaths, packDirectorySelection} = require("src/domain/paths.js");
-const {clone, equalJSON, defaultColor, emptyDraft, draftFromRow, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require("src/domain/skin.js");
+const {clone, equalJSON, defaultColor, emptyDraft, draftFromRow, baseWeapon, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require("src/domain/skin.js");
 const {exportInventory,runtimePlan,validateFilename} = require("src/assets/pack-export.js");
 const {ExportSelection} = require("src/state/export.js");
 const {exportComponent} = require("src/ui/export.js");
 const {createZip} = require("src/integration/zip.js");
+const {skinExportPlan}=require("src/assets/skin-export.js");
 const {lodStatus,planLOD,writeLOD} = require("src/assets/lod.js");
 const {THEMES} = require("src/domain/constants.js");
 const {RegistryRepository} = require("src/storage/registry.js");
@@ -131,7 +132,7 @@ const {detectedNamespace,scanPacks}=require("src/storage/pack-browser.js");
 const {loadPackMetadata, savePackMetadata,metadataFile} = require("src/storage/pack-metadata.js");
 const {newPackPaths, createPack} = require("src/storage/new-pack.js");
 const {RECENT_PACKS, recentPacks, rememberPack} = require("src/storage/recent-packs.js");
-const {atomicJSON, isDirectory} = require("src/storage/files.js");
+const {atomicJSON, isDirectory, assertNoSymbolicLinks} = require("src/storage/files.js");
 const {availableStatuses, sortedStatuses, newCustomStatus, updatedCustomStatus, saveStatuses} = require("src/domain/status.js");
 const {customStatusComponent} = require("src/ui/custom-status.js");
 const {checkPack} = require("src/assets/health.js");
@@ -468,9 +469,71 @@ class Controller {
                 } catch(error) {state.error=error.message;}
                 finally {state.busy=false;state.progress='';}
             };
+            const exportEach=async()=>{
+                if(state.busy || canceled || !state.selected.length)return;
+                Object.assign(state,{busy:true,error:'',notice:'',progress:''});
+                let completed=0;
+                const stopped=()=>canceled || this.disposed || this.manager.repository!==repository;
+                try {
+                    const selected=[...state.selected];
+                    const output=repository.paths.inside('Packed','skins');
+                    if(this.desktop.path.relative(repository.paths.pack,repository.paths.inside('Packed'))==='')throw new Error('Choose a pack folder other than Packed.');
+                    const choice=await new Promise(resolve=>Blockbench.showMessageBox({title:'Export Each',
+                        message:'Export '+selected.length+' selected skin(s) as individual upload ZIPs for the community gallery (mcpworkshop.cc)?\n\nSaved metadata and related assets will be included in each ZIP.\n\nDestination: '+output+'\n\nExisting exports will be kept; repeat filenames receive a number.',
+                        buttons:['Export Each','Cancel'],confirm:0,cancel:1},resolve));
+                    if(choice!==0 || stopped())return;
+                    const current=exportInventory(repository.fs,repository.paths,metadata,this.manager.state.settings.customStatuses);
+                    const before=new Map(inventory.rows.map(row=>[row.key,row])),after=new Map(current.rows.map(row=>[row.key,row]));
+                    const rows=selected.map(key=>{
+                        const row=after.get(key);
+                        if(!before.has(key) || !row || !equalJSON(before.get(key).data,row.data))throw new Error('Skin registries changed. Reopen Export Pack before exporting.');
+                        return row;
+                    });
+                    const skipped=[];
+                    for(let index=0;index<rows.length;index++) {
+                        state.progress='Preparing skin '+(index+1)+' of '+rows.length+' ('+completed+' exported)...';
+                        // Give Blockbench time to paint progress and process window-close events.
+                        await new Promise(resolve=>setTimeout(resolve,0));
+                        if(stopped())break;
+                        const row=rows[index];let plan;
+                        try {
+                            plan=skinExportPlan(repository,row,metadata,{customStatuses:this.manager.state.settings.customStatuses,weaponDisplayName:this.manager.prefixFor(baseWeapon(row.data))});
+                            this.assertSkinExportSaved(plan);
+                        } catch(error) {
+                            skipped.push(String(row.skin.name || row.skin.id)+': '+error.message);
+                            state.error='Skipped '+skipped.length+' skin(s): '+skipped.join(' | ');
+                            console.warn('[MCPSkins Export Each]',row.skin.id,error.message);
+                            continue;
+                        }
+                        state.progress='Exporting skin '+(index+1)+' of '+rows.length+'...';
+                        const zip=await createZip(plan.entries,this.desktop.require('zlib').deflateRawSync,()=>{},stopped);
+                        if(stopped())break;
+                        plan.assertUnchanged();this.assertSkinExportSaved(plan);
+                        assertNoSymbolicLinks(repository.fs,this.desktop.path,repository.paths.root,output);
+                        repository.fs.mkdirSync(output,{recursive:true});
+                        let filename,number=0;
+                        for(;;) {
+                            filename=this.desktop.path.join(output,number?plan.filename.slice(0,-4)+'_'+number+'.zip':plan.filename);
+                            assertNoSymbolicLinks(repository.fs,this.desktop.path,repository.paths.root,filename);
+                            if(!repository.fs.existsSync(filename))break;
+                            number++;
+                        }
+                        // Exclusive creation also protects against files appearing after the check.
+                        let created=false;
+                        try {repository.fs.writeFileSync(filename,new Uint8Array(),{flag:'wx'});created=true;repository.fs.writeFileSync(filename,zip);}
+                        catch(error) {if(created)repository.fs.unlinkSync(filename);throw error;}
+                        completed++;
+                    }
+                    if(!stopped())Blockbench.showQuickMessage('Exported '+completed+' skin upload ZIP(s)'+(skipped.length?' ('+skipped.length+' skipped; see export window)':''),5000);
+                } catch(error) {if(!stopped())state.error=error.message;}
+                finally {
+                    state.notice=completed?'Exported '+completed+' skin upload ZIP(s) to '+repository.paths.inside('Packed','skins')+'.': 'No skins exported.';
+                    state.busy=false;state.progress='';
+                }
+            };
             const close=()=>{cancel();dialog.hide();return false;};
             const dialog=new Dialog('mcpskins_export',{title:'Export Pack',width:1000,buttons:[],component:exportComponent(selection,exportPack,this.manager.state,
-                {preset:applyPreset,savePreset:()=>this.editPreset('exports',null,captureExport(selection),preset=>applyPreset(preset.id))}),onConfirm:close,onCancel:close});
+                {exportEach,preset:applyPreset,savePreset:()=>this.editPreset('exports',null,captureExport(selection),preset=>applyPreset(preset.id))}),onConfirm:close,onCancel:close});
             this.dialogs.add(dialog);dialog.show();return dialog;
         });
     }
@@ -1324,6 +1387,37 @@ class Controller {
             return report;
         });
     }
+    assertSkinExportSaved(plan) {
+        const matches=file=>file && plan.sourceFiles.some(source=>this.bridge.same(file,source));
+        if(typeof ModelProject!=='undefined')for(const project of ModelProject.all) {
+            if(project.saved===false && (matches(project.export_path) || matches(project.save_path)) || (project.textures || []).some(texture=>texture.saved===false && matches(texture.path)))
+                throw new Error('Save this skin\'s painted textures and model in Blockbench before exporting.');
+        }
+        for(const session of this.animations.values())if(matches(session.texture) && !session.disposed && (session.running || session.state.busy || session.state.dirty))
+            throw new Error('Save or discard this skin\'s pending animation edits before exporting.');
+    }
+    exportSkin(row) {
+        if(this.disposed || !this.manager.state.ready || this.skinExporting)return;
+        const repository=this.manager.repository;this.skinExporting=true;
+        return this.runTransition(async()=>{
+            if(this.manager.repository!==repository)throw new Error('The selected pack changed. Try Export Skin again.');
+            const target=this.freshRows([row])[0],metadata=loadPackMetadata(repository.fs,repository.paths);
+            const plan=skinExportPlan(repository,target,metadata,{customStatuses:this.manager.state.settings.customStatuses,weaponDisplayName:this.manager.prefixFor(baseWeapon(target.data))});
+            const checkSaved=()=>this.assertSkinExportSaved(plan);
+            checkSaved();
+            Blockbench.showQuickMessage('Preparing skin upload...',1800);
+            const zip=await createZip(plan.entries,this.desktop.require('zlib').deflateRawSync,()=>{},()=>this.disposed || this.manager.repository!==repository);
+            if(this.disposed || this.manager.repository!==repository)return;
+            plan.assertUnchanged();checkSaved();
+            const output=repository.paths.inside('Packed');
+            if(this.desktop.path.relative(repository.paths.pack,output)==='')throw new Error('Choose a pack folder other than Packed.');
+            repository.fs.mkdirSync(output,{recursive:true});
+            Blockbench.export({type:'MCPSkins skin upload',extensions:['zip'],name:plan.filename,startpath:this.desktop.path.join(output,plan.filename),savetype:'buffer',
+                content:zip.buffer.slice(zip.byteOffset,zip.byteOffset+zip.byteLength),resource_id:'mcpskins_skin_export'},()=>{
+                Blockbench.showQuickMessage('Skin exported for upload'+(plan.manifest.warnings.length?' ('+plan.manifest.warnings.length+' notices in metadata)':''),3500);
+            });
+        }).finally(()=>{this.skinExporting=false;});
+    }
     deleteSkin(row) {
         const repository=this.manager.repository;
         return this.runTransition(async () => {
@@ -1355,6 +1449,7 @@ class Controller {
                 ...sortedStatuses(this.manager.state.settings.customStatuses).map(info => ({name:info.label,icon:'flag',color:info.color,click:()=>this.setStatus(row,info.id)})),
                 {name:'Custom Status',icon:'add',click:()=>this.createCustomStatus()}
             ]},
+            {name:'Export Skin',icon:'file_upload',click:()=>this.exportSkin(row)},
             {name: 'Open File', icon: 'description', click: () => this.run(() => this.desktop.open(row.filename))},
             {name: 'Reveal in File Explorer', icon: 'folder_open', click: () => {
                 if (typeof Blockbench.showItemInFolder === 'function') Blockbench.showItemInFolder(row.filename);
@@ -2225,7 +2320,7 @@ module.exports={generatorOptions};
 },
 "src/version.js": function(module, exports, require) {
 'use strict';
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 const PLUGIN_TITLE = 'MCPSkins Manager v' + VERSION;
 module.exports = {VERSION, PLUGIN_TITLE};
 
@@ -3782,7 +3877,7 @@ function exportComponent(selection,exportPack,preferences=null,actions={}) {
             mixed(rows){return rows.some(row=>this.e.selected.includes(row.key)) && !this.checked(rows);},
             toggleGroup(rows,event){this.e.preset='';selection.toggle(rows,event.target.checked);},all(value){this.e.preset='';selection.all(value);},
             preset(event){actions.preset?.(event.target.value);},savePreset(){actions.savePreset?.();},
-            version(event){selection.version(event.target.value);},exportPack(full){return exportPack(full);}
+            version(event){selection.version(event.target.value);},exportPack(full){return exportPack(full);},exportEach(){return actions.exportEach?.();}
         },
         template:`<section class="mcpskins-export">
             <p>Exports saved files. Save painted textures and models in Blockbench before exporting.</p>
@@ -3798,7 +3893,7 @@ function exportComponent(selection,exportPack,preferences=null,actions={}) {
             <p class="mcpskins-export-note"><strong>Export Pack</strong> includes selected skins and runtime files from assets/ and data/, including Collection Cases metadata. Editing models, frame workspaces, and unused images are omitted. Links to excluded variants are removed in the exported copy.</p>
             <p class="mcpskins-export-note"><strong>Export Full</strong> backs up the entire pack, including all skins and project files, regardless of the selection above.</p>
             <p v-if="e.error" class="mcpskins-health-error" role="alert">{{e.error}}</p><p v-if="e.progress || e.notice" role="status">{{e.progress || e.notice}}</p>
-            <div class="mcpskins-export-actions"><button type="button" :disabled="e.busy" @click="exportPack(true)">Export Full</button><button type="button" :disabled="e.busy || !e.selected.length || !!inventory.errors.length" @click="exportPack(false)">Export Pack</button></div>
+            <div class="mcpskins-export-actions"><button type="button" title="Used for the community gallery (mcpworkshop.cc)." :disabled="e.busy || !e.selected.length" @click="exportEach">Export Each</button><button type="button" :disabled="e.busy" @click="exportPack(true)">Export Full</button><button type="button" :disabled="e.busy || !e.selected.length || !!inventory.errors.length" @click="exportPack(false)">Export Pack</button></div>
         </section>`
     };
 }
@@ -3832,6 +3927,210 @@ async function createZip(entries,deflate,progress=()=>{},canceled=()=>false) {
     return join([...chunks,directory,end]);
 }
 module.exports={createZip};
+
+},
+"src/assets/skin-export.js": function(module, exports, require) {
+'use strict';
+const {clone,isObject,equalJSON,baseWeapon,itemKind,validWeapon}=require("src/domain/skin.js");
+const {rowStatus,statusKey}=require("src/domain/status.js");
+const {modelKey,resourcePath}=require("src/gunpacks/catalog.js");
+const {safeEntry}=require("src/gunpacks/archive.js");
+const {parseJSONC}=require("src/gunpacks/jsonc.js");
+const {scanRarities}=require("src/storage/rarities.js");
+const {isFile,isDirectory,assertNoSymbolicLinks}=require("src/storage/files.js");
+const {pngDimensions}=require("src/assets/lod.js");
+const {VERSION}=require("src/version.js");
+
+const MANIFEST='mcpskins-skin.json';
+const encode=value=>new TextEncoder().encode(JSON.stringify(value,null,2)+'\n');
+const decode=bytes=>new TextDecoder().decode(bytes);
+
+function skinExportPlan(repository,row,metadata={},options={}) {
+    const {fs,paths}=repository,path=paths.path,entries=new Map(),assets=new Map(),watches=new Map(),warnings=[],supporting=[];
+    const relative=file=>path.relative(paths.pack,file).replace(/\\/g,'/');
+    const safe=file=>{
+        if(!safeEntry(relative(file)))throw new Error('Skin export path falls outside the selected pack.');
+        assertNoSymbolicLinks(fs,path,paths.pack,file);
+    };
+    const stamp=file=>{const s=fs.statSync(file);return s.size+':'+s.mtimeMs+':'+s.ctimeMs;};
+    const watch=file=>{
+        safe(file);if(!isFile(fs,file))throw new Error('Required skin export file is missing: '+relative(file));
+        if(fs.statSync(file).size>256*1024*1024)throw new Error('Skin export file exceeds 256 MB: '+relative(file));
+        if(!watches.has(file))watches.set(file,stamp(file));
+        return ()=>{safe(file);if(!isFile(fs,file) || stamp(file)!==watches.get(file))throw new Error('A skin file changed. Try Export Skin again: '+relative(file));};
+    };
+    const read=file=>{const check=watch(file);check();const bytes=fs.readFileSync(file);check();return bytes;};
+    const parse=file=>parseJSONC(decode(read(file)));
+    const record=(file,role,runtime=true,archivePath=relative(file),bytes=null)=>{
+        safe(file);if(!fs.existsSync(file))return null;
+        if(!safeEntry(archivePath))throw new Error('Unsafe archive path.');
+        const check=watch(file);
+        if(entries.has(archivePath))return assets.get(archivePath);
+        if(entries.size>=2048)throw new Error('This skin has too many related files to export.');
+        const descriptor={path:archivePath,role,runtime_path:runtime?relative(file):null,size:bytes?bytes.length:fs.statSync(file).size,
+            content_type:file.endsWith('.png')?'image/png':file.endsWith('.ogg')?'audio/ogg':'application/json'};
+        const entry={name:archivePath,filename:file,read:()=>{check();const result=bytes || fs.readFileSync(file);check();return result;}};
+        entries.set(archivePath,entry);assets.set(archivePath,descriptor);return descriptor;
+    };
+    const png=(file,role)=>{
+        if(!isFile(fs,file))return null;
+        const descriptor=record(file,role),sidecar=file+'.mcmeta';
+        const mcmeta=isFile(fs,sidecar)?parse(sidecar):null;
+        if(mcmeta!==null && !isObject(mcmeta))throw new Error('Invalid animation metadata: '+relative(sidecar));
+        const frame=pngDimensions(read(file),mcmeta);descriptor.frame_width=frame.width;descriptor.frame_height=frame.height;
+        if(mcmeta)record(sidecar,'animation_metadata');
+        return descriptor;
+    };
+    const directoryEntries=directory=>{
+        safe(path.join(directory,'__scan__'));
+        if(!isDirectory(fs,directory))return [];
+        return fs.readdirSync(directory,{withFileTypes:true}).filter(entry=>!entry.isSymbolicLink()).sort((a,b)=>a.name.localeCompare(b.name));
+    };
+    if(!/^data\/[^/]+\/skins\/.+\.json$/.test(relative(row.filename)))throw new Error('Choose a saved skin registry inside the pack.');
+    const registry=parse(row.filename);
+    if(!isObject(registry) || !Array.isArray(registry.skins))throw new Error('The skin registry is invalid. Refresh Files before exporting.');
+    const skin=registry.skins[row.index];
+    if(!isObject(skin) || !equalJSON(registry,row.data) || !equalJSON(skin,row.skin))throw new Error('This skin changed on disk. Refresh Files before exporting.');
+    const metadataFile=path.join(paths.pack,'mcpskins_manager.json');
+    if(isFile(fs,metadataFile)){metadata=parse(metadataFile);if(!isObject(metadata))throw new Error('Pack metadata must be a JSON object.');}
+    const weapon=baseWeapon(registry),kind=itemKind(registry),id=skin.id;
+    if(!validWeapon(weapon) || typeof id!=='string' || !id)throw new Error('The skin needs a valid weapon and skin ID before exporting.');
+    const colon=id.indexOf(':'),namespace=colon<0?'mcpskins':id.slice(0,colon),skinPath=colon<0?id:id.slice(colon+1),weaponPath=weapon.replace(':','/');
+    if(!/^[a-z0-9_.-]+$/.test(namespace) || !/^[a-z0-9_./-]+$/.test(skinPath) || !safeEntry(skinPath) || !safeEntry(weaponPath))throw new Error('Unsafe skin asset ID.');
+    if(registry.skins.filter(s=>s?.id===id).length!==1)throw new Error('This registry contains duplicate skin IDs. Fix them before exporting.');
+    const base=paths.inside(paths.folder,'assets',namespace,'textures','skins',...weaponPath.split('/'),...skinPath.split('/'));
+    if(!png(base+'.png','color'))throw new Error('The skin texture is missing. Save it in Blockbench or use Open Model to prepare it before exporting.');
+    const textureKinds=kind==='gun'?['','_icon','_hud','_hud_empty','_lod']:['','_icon'];
+    for(const suffix of textureKinds)for(const map of ['','_n','_s'])png(base+suffix+map+'.png',suffix?suffix.slice(1)+map:map==='_n'?'normal':map==='_s'?'specular':'color');
+    for(const [suffix,label] of [['_icon','icon'],...(kind==='gun'?[['_hud','HUD']]:[])])if(!isFile(fs,base+suffix+'.png'))warnings.push('No '+label+' image is included.');
+    if(kind==='gun')record(paths.inside(paths.folder,'assets',namespace,'animations','skins',...weaponPath.split('/'),...skinPath.split('/'))+'.animation.json','animation');
+
+    const modelId=id.replace(/[:/]/g,'_'),key=modelKey(weapon,kind),references=metadata.weapon_models || {},lodReferences=metadata.weapon_lod_models || {};
+    const models={main_reference:typeof references[key]==='string'?references[key]:null,lod_reference:typeof lodReferences[key]==='string'?lodReferences[key]:null,custom_model:false};
+    const modelFile=reference=>paths.inside(paths.folder,...resourcePath(reference,'geo_models','.json').slice(0,-5).split('/'))+'__skin_'+modelId+'.json';
+    for(const [reference,role] of [[models.main_reference,'model'],[models.lod_reference,'lod_model']])if(reference) {
+        const descriptor=record(modelFile(reference),role);if(descriptor){descriptor.model_reference=reference;if(role==='model')models.custom_model=true;}
+    }
+    // Older packs may have canonical models but no remembered source reference.
+    const gun=weapon.split('/').pop().split(':').pop(),modelNamespace=weapon.split(':')[0];
+    for(const [ref,role] of [[modelNamespace+':gun/'+gun,'model'],[modelNamespace+':gun/'+gun+'_geo','model'],[modelNamespace+':gun/lod/'+gun,'lod_model']]) {
+        if(kind!=='gun')continue;
+        if(role==='model' && models.main_reference || role==='lod_model' && Object.hasOwn(lodReferences,key))continue;
+        const descriptor=record(modelFile(ref),role);
+        if(descriptor){descriptor.model_reference=ref;if(role==='model'){models.custom_model=true;models.main_reference=ref;}else models.lod_reference=ref;}
+    }
+    for(const suffix of ['.geo.json','.json'])record(base+suffix,'editing_reference',false,'references/models/'+modelId+suffix);
+
+    const dataRoot=paths.inside(paths.folder,'data'),namespaces=directoryEntries(dataRoot).filter(e=>e.isDirectory()).map(e=>e.name);
+    const rarityScan=scanRarities(fs,paths),rarity=String(skin.rarity || 'common').toLowerCase(),rarityIds=new Set(),queue=[rarity];
+    const definition=(file,role,data)=>{
+        if(!isObject(data))throw new Error('Invalid '+role+' definition: '+relative(file));
+        const descriptor=record(file,role);supporting.push({kind:role,path:descriptor.path,data:clone(data)});
+    };
+    while(queue.length) {
+        const rarityId=queue.shift();if(rarityIds.has(rarityId))continue;rarityIds.add(rarityId);
+        const found=rarityScan.definitions[rarityId];if(!found)continue;
+        const data=parse(found.filename);definition(found.filename,'rarity',data);
+        if(typeof data.fuses_into==='string')queue.push(data.fuses_into.toLowerCase());
+        if(Array.isArray(data.fuses_into))for(const target of data.fuses_into)if(typeof target?.rarity==='string')queue.push(target.rarity.toLowerCase());
+    }
+    if(!Object.hasOwn(rarityScan.rarities,rarity))warnings.push('The rarity definition is not available in this pack: '+rarity+'.');
+    const collection=typeof skin.collection==='string'?skin.collection.trim():'';
+    for(const ns of namespaces) {
+        const cases=path.join(dataRoot,ns,'collection_cases');
+        if(collection)for(const entry of directoryEntries(cases).filter(e=>e.isFile() && e.name.endsWith('.json'))) {
+            const file=path.join(cases,entry.name);let data;try{data=parse(file);}catch{warnings.push('Skipped unreadable collection metadata: '+relative(file));continue;}
+            if(isObject(data) && typeof data.collection==='string' && (data.collection==='*' || data.collection.trim().toLowerCase()===collection.toLowerCase()))definition(file,'collection',data);
+        }
+        const language=path.join(dataRoot,ns,'skin_lang');
+        for(const entry of directoryEntries(language).filter(e=>e.isFile() && e.name.endsWith('.json'))) {
+            const file=path.join(language,entry.name);let data;try{data=parse(file);}catch{warnings.push('Skipped unreadable language metadata: '+relative(file));continue;}if(!isObject(data))continue;
+            const collectionKey='collection.'+collection.toLowerCase().replace(/[^a-z0-9]/g,'_');
+            const selected=Object.fromEntries(Object.entries(data).filter(([key])=>key.startsWith('skin.'+id+'.') || collection && key===collectionKey || [...rarityIds].some(r=>key==='rarity.'+r)));
+            if(Object.keys(selected).length){record(file,'language',true,relative(file),encode(selected));supporting.push({kind:'language',path:relative(file),data:selected});}
+        }
+    }
+    const external=new Set(),visited=new Set();
+    const resource=value=>{
+        if(typeof value!=='string' || !/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(value))return;
+        const [ns,name]=value.split(':');if(!safeEntry(name))throw new Error('Unsafe referenced resource.');
+        const candidates=/\.(png|json|ogg|mcmeta)$/.test(name)?[name]:[name,name+'.json',name+'.png','textures/'+name+'.png','models/'+name+'.json','models/item/'+name+'.json'];
+        let found=false;
+        for(const candidate of candidates) {
+            const file=paths.inside(paths.folder,'assets',ns,...candidate.split('/'));
+            if(!isFile(fs,file) || !/\.(png|json|ogg|mcmeta)$/.test(file))continue;
+            found=true;if(file.endsWith('.png'))png(file,'resource');else record(file,'resource');
+        }
+        if(!found)external.add(value);
+    };
+    const visit=value=>{if(typeof value==='string')resource(value);else if(Array.isArray(value))value.forEach(visit);else if(isObject(value))Object.values(value).forEach(visit);};
+    // Iterate as dependencies append entries, with a cap in record() and cycle tracking.
+    for(const [name,entry] of entries)if(name.endsWith('.json') && !visited.has(name)) {visited.add(name);const data=parseJSONC(decode(entry.read()));visit(data);}
+
+    if(skin.variants!==undefined && (!Array.isArray(skin.variants) || skin.variants.some(id=>typeof id!=='string' || !id.trim())))throw new Error('Correct this skin\'s variant IDs before exporting.');
+    const parents=registry.skins.filter(s=>isObject(s) && typeof s.id==='string' && Array.isArray(s.variants) && s.variants.includes(id)).map(s=>({id:s.id,name:typeof s.name==='string'?s.name:'',levels:clone((Array.isArray(s.levels)?s.levels:[]).filter(level=>level?.variant===id))}));
+    const required=new Set([...(Array.isArray(skin.variants)?skin.variants:[]),...(Array.isArray(skin.levels)?skin.levels.map(level=>level?.variant).filter(v=>typeof v==='string' && v):[])]);
+    for(const linked of required)warnings.push('Linked skin '+linked+' is referenced but is not bundled.');
+    for(const parent of parents)warnings.push('This skin is a variant of '+parent.id+'; the parent skin is not bundled.');
+    if(![...assets.values()].some(asset=>asset.role==='model' || asset.role==='editing_reference'))warnings.push('No preview geometry is bundled. A 3D website preview needs the source weapon model.');
+    const globals=clone(registry);delete globals.skins;
+    const name=typeof skin.name==='string'?skin.name:'',separator=name.indexOf(' | '),prefix=separator<0?'':name.slice(0,separator),status=rowStatus(metadata,paths,row,options.customStatuses || []);
+    const statusId=metadata.skin_statuses?.[statusKey(paths,row)] || null;
+    const manifest={format:'mcpskins.skin',format_version:1,exported_at:options.exportedAt || new Date().toISOString(),generator:{id:'mcpskins_asset_manager',name:'MCPSkins Manager',version:VERSION},
+        skin:clone(skin),registry:{path:relative(row.filename),namespace:relative(row.filename).split('/')[1],metadata:globals},
+        pack:{title:typeof metadata.title==='string' && metadata.title?metadata.title:'Pack Name',author:typeof metadata.author==='string'?metadata.author:'',...(typeof metadata.version==='string'?{version:metadata.version}:{})},
+        author:{skin:typeof skin.author==='string'?skin.author:null,registry:typeof registry.author==='string'?registry.author:null,effective:typeof skin.author==='string' && skin.author.trim()?skin.author:typeof registry.author==='string'?registry.author:null},
+        rarity:rarityScan.rarities[rarity]?clone(rarityScan.rarities[rarity]):{id:rarity,name:rarity,color:null,order:null},
+        manager:{status:status?{id:statusId,...clone(status)}:null,weapon_display_name:options.weaponDisplayName || prefix || gun,name_prefix:prefix,...models},
+        relationships:{variant_of:parents,variants:[...required]},dependencies:{weapon:{id:weapon,type:kind},skins:[...new Set([...required,...parents.map(p=>p.id)])].map(id=>({id,bundled:false})),resources:[...external].sort()},
+        assets:[...assets.values()],supporting_data:supporting,warnings};
+    entries.set(MANIFEST,{name:MANIFEST,read:()=>encode(manifest)});
+    const assertUnchanged=()=>{for(const file of watches.keys())watch(file)();};
+    assertUnchanged();
+    return {manifest,entries:[...entries.values()].sort((a,b)=>a.name.localeCompare(b.name)),sourceFiles:[...watches.keys()],filename:'MCPSkin_'+modelId+'.zip',assertUnchanged};
+}
+module.exports={MANIFEST,skinExportPlan};
+
+},
+"src/storage/rarities.js": function(module, exports, require) {
+'use strict';
+const {defaultRarities} = require("src/domain/rarities.js");
+const {readJSON, isDirectory} = require("src/storage/files.js");
+
+// Definitions are pack-wide: their namespace does not have to match the skins namespace.
+function scanRarities(fs, paths) {
+    let rarities = defaultRarities(), definitions = {};
+    const warnings = [], seen = new Set(), data = paths.path.join(paths.pack, 'data');
+    const warn = (filename, message) => warnings.push({filename, message});
+    if (!isDirectory(fs, data)) return {rarities, warnings, definitions};
+    try {
+        const namespaces = fs.readdirSync(data, {withFileTypes: true}).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+        for (const namespace of namespaces) {
+            const directory = paths.path.join(data, namespace, 'skin_rarities');
+            if (!isDirectory(fs, directory)) continue;
+            try {
+                const files = fs.readdirSync(directory, {withFileTypes: true}).filter(entry => entry.isFile() && entry.name.endsWith('.json')).map(entry => entry.name).sort();
+                for (const file of files) {
+                    const filename = paths.path.join(directory, file), id = file.slice(0, -5).toLowerCase();
+                    try {
+                        const value = readJSON(fs, filename);
+                        if (!/^[a-z0-9_.-]+$/.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a rarity object with a valid filename ID.');
+                        if (value.name !== undefined && typeof value.name !== 'string') throw new Error('Rarity name must be text.');
+                        if (value.color !== undefined && (typeof value.color !== 'string' || !/^(#|0x)[0-9a-f]{6}$/i.test(value.color))) throw new Error('Rarity color must be a six-digit RGB value.');
+                        if (value.order !== undefined && !Number.isSafeInteger(value.order)) throw new Error('Rarity order must be a safe whole number.');
+                        if (seen.has(id)) warn(filename, 'Duplicate rarity ' + id + '; using ' + filename + '.');
+                        seen.add(id);
+                        definitions = {...definitions, [id]: {id, filename, namespace, data: value}};
+                        rarities = {...rarities, [id]: {id, name: value.name ?? id,
+                            color: value.color === undefined ? '#FFFFFF' : '#' + value.color.slice(-6).toUpperCase(), order: value.order ?? 0}};
+                    } catch (error) { warn(filename, 'Invalid rarity definition ' + filename + ': ' + error.message); }
+                }
+            } catch (error) { warn(directory, 'Unable to scan rarities: ' + error.message); }
+        }
+    } catch (error) { warn(data, 'Unable to scan rarities: ' + error.message); }
+    return {rarities, warnings, definitions};
+}
+module.exports = {scanRarities};
 
 },
 "src/assets/lod.js": function(module, exports, require) {
@@ -4076,47 +4375,6 @@ class RegistryRepository {
 }
 
 module.exports = {RegistryRepository};
-
-},
-"src/storage/rarities.js": function(module, exports, require) {
-'use strict';
-const {defaultRarities} = require("src/domain/rarities.js");
-const {readJSON, isDirectory} = require("src/storage/files.js");
-
-// Definitions are pack-wide: their namespace does not have to match the skins namespace.
-function scanRarities(fs, paths) {
-    let rarities = defaultRarities(), definitions = {};
-    const warnings = [], seen = new Set(), data = paths.path.join(paths.pack, 'data');
-    const warn = (filename, message) => warnings.push({filename, message});
-    if (!isDirectory(fs, data)) return {rarities, warnings, definitions};
-    try {
-        const namespaces = fs.readdirSync(data, {withFileTypes: true}).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
-        for (const namespace of namespaces) {
-            const directory = paths.path.join(data, namespace, 'skin_rarities');
-            if (!isDirectory(fs, directory)) continue;
-            try {
-                const files = fs.readdirSync(directory, {withFileTypes: true}).filter(entry => entry.isFile() && entry.name.endsWith('.json')).map(entry => entry.name).sort();
-                for (const file of files) {
-                    const filename = paths.path.join(directory, file), id = file.slice(0, -5).toLowerCase();
-                    try {
-                        const value = readJSON(fs, filename);
-                        if (!/^[a-z0-9_.-]+$/.test(id) || !value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a rarity object with a valid filename ID.');
-                        if (value.name !== undefined && typeof value.name !== 'string') throw new Error('Rarity name must be text.');
-                        if (value.color !== undefined && (typeof value.color !== 'string' || !/^(#|0x)[0-9a-f]{6}$/i.test(value.color))) throw new Error('Rarity color must be a six-digit RGB value.');
-                        if (value.order !== undefined && !Number.isSafeInteger(value.order)) throw new Error('Rarity order must be a safe whole number.');
-                        if (seen.has(id)) warn(filename, 'Duplicate rarity ' + id + '; using ' + filename + '.');
-                        seen.add(id);
-                        definitions = {...definitions, [id]: {id, filename, namespace, data: value}};
-                        rarities = {...rarities, [id]: {id, name: value.name ?? id,
-                            color: value.color === undefined ? '#FFFFFF' : '#' + value.color.slice(-6).toUpperCase(), order: value.order ?? 0}};
-                    } catch (error) { warn(filename, 'Invalid rarity definition ' + filename + ': ' + error.message); }
-                }
-            } catch (error) { warn(directory, 'Unable to scan rarities: ' + error.message); }
-        }
-    } catch (error) { warn(data, 'Unable to scan rarities: ' + error.message); }
-    return {rarities, warnings, definitions};
-}
-module.exports = {scanRarities};
 
 },
 "src/storage/delete-skin.js": function(module, exports, require) {

@@ -11,11 +11,12 @@ const {animationComponent} = require('./ui/animation');
 const {NativeAnimations,saveNativeMetadata} = require('./integration/native-animation');
 const {UpdateChecker} = require('./integration/updates');
 const {PackPaths, packDirectorySelection} = require('./domain/paths');
-const {clone, equalJSON, defaultColor, emptyDraft, draftFromRow, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require('./domain/skin');
+const {clone, equalJSON, defaultColor, emptyDraft, draftFromRow, baseWeapon, validComponent, normalizedWeapon, validWeapon, isDefaultWeapon, sanitizeWeaponNames, isObject} = require('./domain/skin');
 const {exportInventory,runtimePlan,validateFilename} = require('./assets/pack-export');
 const {ExportSelection} = require('./state/export');
 const {exportComponent} = require('./ui/export');
 const {createZip} = require('./integration/zip');
+const {skinExportPlan}=require('./assets/skin-export');
 const {lodStatus,planLOD,writeLOD} = require('./assets/lod');
 const {THEMES} = require('./domain/constants');
 const {RegistryRepository} = require('./storage/registry');
@@ -35,7 +36,7 @@ const {detectedNamespace,scanPacks}=require('./storage/pack-browser');
 const {loadPackMetadata, savePackMetadata,metadataFile} = require('./storage/pack-metadata');
 const {newPackPaths, createPack} = require('./storage/new-pack');
 const {RECENT_PACKS, recentPacks, rememberPack} = require('./storage/recent-packs');
-const {atomicJSON, isDirectory} = require('./storage/files');
+const {atomicJSON, isDirectory, assertNoSymbolicLinks} = require('./storage/files');
 const {availableStatuses, sortedStatuses, newCustomStatus, updatedCustomStatus, saveStatuses} = require('./domain/status');
 const {customStatusComponent} = require('./ui/custom-status');
 const {checkPack} = require('./assets/health');
@@ -372,9 +373,71 @@ class Controller {
                 } catch(error) {state.error=error.message;}
                 finally {state.busy=false;state.progress='';}
             };
+            const exportEach=async()=>{
+                if(state.busy || canceled || !state.selected.length)return;
+                Object.assign(state,{busy:true,error:'',notice:'',progress:''});
+                let completed=0;
+                const stopped=()=>canceled || this.disposed || this.manager.repository!==repository;
+                try {
+                    const selected=[...state.selected];
+                    const output=repository.paths.inside('Packed','skins');
+                    if(this.desktop.path.relative(repository.paths.pack,repository.paths.inside('Packed'))==='')throw new Error('Choose a pack folder other than Packed.');
+                    const choice=await new Promise(resolve=>Blockbench.showMessageBox({title:'Export Each',
+                        message:'Export '+selected.length+' selected skin(s) as individual upload ZIPs for the community gallery (mcpworkshop.cc)?\n\nSaved metadata and related assets will be included in each ZIP.\n\nDestination: '+output+'\n\nExisting exports will be kept; repeat filenames receive a number.',
+                        buttons:['Export Each','Cancel'],confirm:0,cancel:1},resolve));
+                    if(choice!==0 || stopped())return;
+                    const current=exportInventory(repository.fs,repository.paths,metadata,this.manager.state.settings.customStatuses);
+                    const before=new Map(inventory.rows.map(row=>[row.key,row])),after=new Map(current.rows.map(row=>[row.key,row]));
+                    const rows=selected.map(key=>{
+                        const row=after.get(key);
+                        if(!before.has(key) || !row || !equalJSON(before.get(key).data,row.data))throw new Error('Skin registries changed. Reopen Export Pack before exporting.');
+                        return row;
+                    });
+                    const skipped=[];
+                    for(let index=0;index<rows.length;index++) {
+                        state.progress='Preparing skin '+(index+1)+' of '+rows.length+' ('+completed+' exported)...';
+                        // Give Blockbench time to paint progress and process window-close events.
+                        await new Promise(resolve=>setTimeout(resolve,0));
+                        if(stopped())break;
+                        const row=rows[index];let plan;
+                        try {
+                            plan=skinExportPlan(repository,row,metadata,{customStatuses:this.manager.state.settings.customStatuses,weaponDisplayName:this.manager.prefixFor(baseWeapon(row.data))});
+                            this.assertSkinExportSaved(plan);
+                        } catch(error) {
+                            skipped.push(String(row.skin.name || row.skin.id)+': '+error.message);
+                            state.error='Skipped '+skipped.length+' skin(s): '+skipped.join(' | ');
+                            console.warn('[MCPSkins Export Each]',row.skin.id,error.message);
+                            continue;
+                        }
+                        state.progress='Exporting skin '+(index+1)+' of '+rows.length+'...';
+                        const zip=await createZip(plan.entries,this.desktop.require('zlib').deflateRawSync,()=>{},stopped);
+                        if(stopped())break;
+                        plan.assertUnchanged();this.assertSkinExportSaved(plan);
+                        assertNoSymbolicLinks(repository.fs,this.desktop.path,repository.paths.root,output);
+                        repository.fs.mkdirSync(output,{recursive:true});
+                        let filename,number=0;
+                        for(;;) {
+                            filename=this.desktop.path.join(output,number?plan.filename.slice(0,-4)+'_'+number+'.zip':plan.filename);
+                            assertNoSymbolicLinks(repository.fs,this.desktop.path,repository.paths.root,filename);
+                            if(!repository.fs.existsSync(filename))break;
+                            number++;
+                        }
+                        // Exclusive creation also protects against files appearing after the check.
+                        let created=false;
+                        try {repository.fs.writeFileSync(filename,new Uint8Array(),{flag:'wx'});created=true;repository.fs.writeFileSync(filename,zip);}
+                        catch(error) {if(created)repository.fs.unlinkSync(filename);throw error;}
+                        completed++;
+                    }
+                    if(!stopped())Blockbench.showQuickMessage('Exported '+completed+' skin upload ZIP(s)'+(skipped.length?' ('+skipped.length+' skipped; see export window)':''),5000);
+                } catch(error) {if(!stopped())state.error=error.message;}
+                finally {
+                    state.notice=completed?'Exported '+completed+' skin upload ZIP(s) to '+repository.paths.inside('Packed','skins')+'.': 'No skins exported.';
+                    state.busy=false;state.progress='';
+                }
+            };
             const close=()=>{cancel();dialog.hide();return false;};
             const dialog=new Dialog('mcpskins_export',{title:'Export Pack',width:1000,buttons:[],component:exportComponent(selection,exportPack,this.manager.state,
-                {preset:applyPreset,savePreset:()=>this.editPreset('exports',null,captureExport(selection),preset=>applyPreset(preset.id))}),onConfirm:close,onCancel:close});
+                {exportEach,preset:applyPreset,savePreset:()=>this.editPreset('exports',null,captureExport(selection),preset=>applyPreset(preset.id))}),onConfirm:close,onCancel:close});
             this.dialogs.add(dialog);dialog.show();return dialog;
         });
     }
@@ -1228,6 +1291,37 @@ class Controller {
             return report;
         });
     }
+    assertSkinExportSaved(plan) {
+        const matches=file=>file && plan.sourceFiles.some(source=>this.bridge.same(file,source));
+        if(typeof ModelProject!=='undefined')for(const project of ModelProject.all) {
+            if(project.saved===false && (matches(project.export_path) || matches(project.save_path)) || (project.textures || []).some(texture=>texture.saved===false && matches(texture.path)))
+                throw new Error('Save this skin\'s painted textures and model in Blockbench before exporting.');
+        }
+        for(const session of this.animations.values())if(matches(session.texture) && !session.disposed && (session.running || session.state.busy || session.state.dirty))
+            throw new Error('Save or discard this skin\'s pending animation edits before exporting.');
+    }
+    exportSkin(row) {
+        if(this.disposed || !this.manager.state.ready || this.skinExporting)return;
+        const repository=this.manager.repository;this.skinExporting=true;
+        return this.runTransition(async()=>{
+            if(this.manager.repository!==repository)throw new Error('The selected pack changed. Try Export Skin again.');
+            const target=this.freshRows([row])[0],metadata=loadPackMetadata(repository.fs,repository.paths);
+            const plan=skinExportPlan(repository,target,metadata,{customStatuses:this.manager.state.settings.customStatuses,weaponDisplayName:this.manager.prefixFor(baseWeapon(target.data))});
+            const checkSaved=()=>this.assertSkinExportSaved(plan);
+            checkSaved();
+            Blockbench.showQuickMessage('Preparing skin upload...',1800);
+            const zip=await createZip(plan.entries,this.desktop.require('zlib').deflateRawSync,()=>{},()=>this.disposed || this.manager.repository!==repository);
+            if(this.disposed || this.manager.repository!==repository)return;
+            plan.assertUnchanged();checkSaved();
+            const output=repository.paths.inside('Packed');
+            if(this.desktop.path.relative(repository.paths.pack,output)==='')throw new Error('Choose a pack folder other than Packed.');
+            repository.fs.mkdirSync(output,{recursive:true});
+            Blockbench.export({type:'MCPSkins skin upload',extensions:['zip'],name:plan.filename,startpath:this.desktop.path.join(output,plan.filename),savetype:'buffer',
+                content:zip.buffer.slice(zip.byteOffset,zip.byteOffset+zip.byteLength),resource_id:'mcpskins_skin_export'},()=>{
+                Blockbench.showQuickMessage('Skin exported for upload'+(plan.manifest.warnings.length?' ('+plan.manifest.warnings.length+' notices in metadata)':''),3500);
+            });
+        }).finally(()=>{this.skinExporting=false;});
+    }
     deleteSkin(row) {
         const repository=this.manager.repository;
         return this.runTransition(async () => {
@@ -1259,6 +1353,7 @@ class Controller {
                 ...sortedStatuses(this.manager.state.settings.customStatuses).map(info => ({name:info.label,icon:'flag',color:info.color,click:()=>this.setStatus(row,info.id)})),
                 {name:'Custom Status',icon:'add',click:()=>this.createCustomStatus()}
             ]},
+            {name:'Export Skin',icon:'file_upload',click:()=>this.exportSkin(row)},
             {name: 'Open File', icon: 'description', click: () => this.run(() => this.desktop.open(row.filename))},
             {name: 'Reveal in File Explorer', icon: 'folder_open', click: () => {
                 if (typeof Blockbench.showItemInFolder === 'function') Blockbench.showItemInFolder(row.filename);

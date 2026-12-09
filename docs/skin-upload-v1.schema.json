@@ -1,0 +1,431 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MCPSkins single-skin upload manifest v1",
+  "type": "object",
+  "required": [
+    "format",
+    "format_version",
+    "exported_at",
+    "generator",
+    "skin",
+    "registry",
+    "pack",
+    "author",
+    "rarity",
+    "manager",
+    "relationships",
+    "dependencies",
+    "assets",
+    "supporting_data",
+    "warnings"
+  ],
+  "properties": {
+    "format": {
+      "const": "mcpskins.skin"
+    },
+    "format_version": {
+      "const": 1
+    },
+    "exported_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "generator": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "const": "mcpskins_asset_manager"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "skin": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "registry": {
+      "type": "object",
+      "required": [
+        "path",
+        "namespace",
+        "metadata"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "namespace": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metadata": {
+          "type": "object",
+          "not": {
+            "required": [
+              "skins"
+            ]
+          }
+        }
+      }
+    },
+    "pack": {
+      "type": "object",
+      "required": [
+        "title",
+        "author"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "skin",
+        "registry",
+        "effective"
+      ],
+      "properties": {
+        "skin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "registry": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effective": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "rarity": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "color",
+        "order"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "color": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "order": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "manager": {
+      "type": "object",
+      "required": [
+        "status",
+        "weapon_display_name",
+        "name_prefix",
+        "main_reference",
+        "lod_reference",
+        "custom_model"
+      ],
+      "properties": {
+        "status": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "id",
+                "label",
+                "color",
+                "order"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "color": {
+                  "type": "string"
+                },
+                "order": {
+                  "type": "integer"
+                }
+              }
+            }
+          ]
+        },
+        "weapon_display_name": {
+          "type": "string"
+        },
+        "name_prefix": {
+          "type": "string"
+        },
+        "main_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lod_reference": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "custom_model": {
+          "type": "boolean"
+        }
+      }
+    },
+    "relationships": {
+      "type": "object",
+      "required": [
+        "variant_of",
+        "variants"
+      ],
+      "properties": {
+        "variant_of": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "levels"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "levels": {
+                "type": "array"
+              }
+            }
+          }
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "required": [
+        "weapon",
+        "skins",
+        "resources"
+      ],
+      "properties": {
+        "weapon": {
+          "type": "object",
+          "required": [
+            "id",
+            "type"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z0-9_.-]+:[a-z0-9_./-]+$"
+            },
+            "type": {
+              "enum": [
+                "gun",
+                "attachment",
+                "melee",
+                "throwable",
+                "consumable"
+              ]
+            }
+          }
+        },
+        "skins": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "bundled"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "bundled": {
+                "const": false
+              }
+            }
+          }
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "assets": {
+      "type": "array",
+      "minItems": 1,
+      "contains": {
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "const": "color"
+          }
+        }
+      },
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "role",
+          "runtime_path",
+          "size",
+          "content_type"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/path"
+          },
+          "role": {
+            "type": "string"
+          },
+          "runtime_path": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/path"
+                  },
+                  {
+                    "pattern": "^(assets|data)/"
+                  }
+                ]
+              }
+            ]
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 268435456
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "frame_width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "frame_height": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "model_reference": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "supporting_data": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "path",
+          "data"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "rarity",
+              "collection",
+              "language"
+            ]
+          },
+          "path": {
+            "$ref": "#/$defs/path"
+          },
+          "data": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?(?:/|$))[^\\\\\\u0000-\\u001f:]+$"
+    }
+  }
+}
